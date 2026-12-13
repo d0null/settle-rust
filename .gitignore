@@ -1,0 +1,15 @@
+# Build outputs
+/target/
+/tizen-nui/bin/
+/tizen-nui/obj/
+*.tpk
+*.user
+*.suo
+
+# Personal API keys & local config (copy config.example.json -> config.json)
+/tizen-nui/res/config.json
+
+# Scratch / OS files
+.DS_Store
+Thumbs.db
+package-tpk.mjs

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-tizen8.0</TargetFramework>
+    <RootNamespace>SettleRust</RootNamespace>
+    <AssemblyName>SettleRust</AssemblyName>
+    <LangVersion>10.0</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <TpkIncludeFiles Include="..\target\armv7-unknown-linux-gnueabi\release\libsettle.so" Link="lib\libsettle.so" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,59 @@
+{
+  "locale": "en-US",
+  "region": "US",
+  "pcUrl": "",
+  "weather": {
+    "latitude": 40.7128,
+    "longitude": -74.006,
+    "label": "New York",
+    "timezone": "auto"
+  },
+  "wallpaper": {
+    "queries": [
+      "minimalist mountain landscape",
+      "calm ocean twilight",
+      "modern architecture dusk"
+    ],
+    "width": 1280,
+    "height": 720
+  },
+  "keys": {
+    "tmdb": "",
+    "unsplash": "",
+    "omdb": ""
+  },
+  "controlCenter": {
+    "vetroPort": 8099,
+    "vetroHost": "",
+    "pictureModes": [
+      { "code": 65536, "name": "Dynamic" },
+      { "code": 65537, "name": "Standard" },
+      { "code": 65552, "name": "Eco" },
+      { "code": 65538, "name": "Movie" }
+    ],
+    "soundModes": [
+      { "code": 1, "name": "Standard" },
+      { "code": 5, "name": "Amplify" }
+    ],
+    "inputs": [
+      { "type": 13, "label": "HDMI 1" },
+      { "type": 14, "label": "HDMI 2" },
+      { "type": 15, "label": "HDMI 3" },
+      { "type": 16, "label": "HDMI 4" },
+      { "type": 0, "label": "TV" }
+    ]
+  },
+  "samsungHome": [
+    "com.samsung.tv.home.media",
+    "com.samsung.tv.home.sidebar",
+    "com.samsung.tv.coba.newhome"
+  ],
+  "nuvio": {
+    "operation": "http://tizen.org/appcontrol/operation/default",
+    "key": "contentTarget",
+    "apps": [
+      { "appId": "NuvioTV002.Nuvio", "link": "nuvio-legacy://meta/{type}/{tmdb}" },
+      { "appId": "NuvioTV001.NuvioTV", "link": "nuvio://tmdb/{type}/{tmdb}" }
+    ]
+  }
+}

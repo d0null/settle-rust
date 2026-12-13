@@ -1,0 +1,2 @@
+[target.armv7-unknown-linux-gnueabi]
+linker = "zig-cc-armv7.cmd"
