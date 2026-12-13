@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Net.Http;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -26,7 +28,7 @@ namespace SettleRust
         public const string NativeAppId = "SettleRs01.Native";
         public const string WebAppId = "SettleTv01.Settle";
 
-        private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
+        private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(45) };
         private readonly string[] _hosts;
         private readonly int _port;
         private string _activeBase;
@@ -36,6 +38,22 @@ namespace SettleRust
             _port = cfg.VetroPort > 0 ? cfg.VetroPort : 8099;
             var list = new List<string>();
             if (!string.IsNullOrWhiteSpace(cfg.VetroHost)) list.Add(cfg.VetroHost.Trim());
+            // Auto-discover TV's own LAN IPv4 addresses (some Tizen 9/10 TVs block 127.0.0.1 loopback)
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up || ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        var ip = ua.Address.ToString();
+                        if (!ip.StartsWith("127.") && !ip.StartsWith("169.254.") && !list.Contains(ip))
+                            list.Add(ip);
+                    }
+                }
+            }
+            catch { }
             if (!list.Contains("127.0.0.1")) list.Add("127.0.0.1");
             _hosts = list.ToArray();
         }
@@ -258,6 +276,37 @@ namespace SettleRust
         {
             if (!Regex.IsMatch(appId ?? "", @"^[A-Za-z0-9._-]+$")) return Task.FromResult((false, "bad id"));
             return ExecAsync($"app_launcher -k {appId} 2>&1");
+        }
+
+        public async Task<(bool, string)> UninstallAppAsync(string pkgId, string appId)
+        {
+            if (!Regex.IsMatch(pkgId ?? "", @"^[A-Za-z0-9._-]+$") || !Regex.IsMatch(appId ?? "", @"^[A-Za-z0-9._-]+$"))
+                return (false, "bad package id");
+
+            // 1. Primary path: Vetro's official POST /components/action { appId, action: "uninstall" }
+            var b = await EnsureBaseAsync();
+            if (b != null)
+            {
+                try
+                {
+                    var payload = JsonSerializer.Serialize(new { appId, action = "uninstall" });
+                    using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+                    using var resp = await _http.PostAsync(b + "/components/action", content);
+                    var body = await resp.Content.ReadAsStringAsync();
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        using var doc = JsonDocument.Parse(body);
+                        if (doc.RootElement.TryGetProperty("ok", out var okEl) && okEl.GetBoolean())
+                            return (true, "uninstalled via Vetro");
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Fallback: direct root pkgcmd / vd_appuninstall via /exec
+            var cmd = $"pkgcmd -u -n {pkgId} 2>&1; r=$?; echo pkgcmd_exit_$r; " +
+                      $"if [ $r -ne 0 ] && command -v vd_appuninstall >/dev/null 2>&1; then vd_appuninstall {appId} 2>&1; echo vd_exit_$?; fi";
+            return await ExecAsync(cmd);
         }
 
         public async Task<List<string>> GetRunningAppIdsAsync()

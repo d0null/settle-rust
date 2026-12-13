@@ -15,6 +15,7 @@ namespace SettleRust
     internal sealed class AppEntry
     {
         public string Id { get; set; } = "";
+        public string PackageId { get; set; } = "";
         public string Label { get; set; } = "";
         public string IconPath { get; set; } = "";
         public Color Bg { get; set; } = new(0.11f, 0.13f, 0.17f, 1f);
@@ -42,6 +43,7 @@ namespace SettleRust
             "VelvetTV01.Velvet"
         };
 
+        private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromMilliseconds(900) };
         private readonly AppConfig _cfg;
         public List<AppEntry> AllApps { get; private set; } = new();
         public List<string> DockIds { get; private set; } = new();
@@ -80,7 +82,7 @@ namespace SettleRust
                     bool keep = Preloaded.Contains(id) ||
                                 (a.IsNoDisplay == false && StoreIdRe.IsMatch(id) && !NoiseRe.IsMatch(id + " " + name));
                     if (!keep) continue;
-                    list.Add(MakeDecorated(id, name, a.IconPath ?? ""));
+                    list.Add(MakeDecorated(id, name, a.IconPath ?? "", a.PackageId ?? ""));
                 }
                 if (list.Count > 0)
                 {
@@ -91,12 +93,13 @@ namespace SettleRust
             catch { }
         }
 
-        private static AppEntry MakeDecorated(string id, string rawName, string iconPath)
+        private static AppEntry MakeDecorated(string id, string rawName, string iconPath, string packageId = "")
         {
+            var pkg = !string.IsNullOrEmpty(packageId) ? packageId : (id.Contains('.') ? id.Substring(0, id.IndexOf('.')) : id);
             var label = rawName.Split(new[] { " - ", " : ", " | " }, StringSplitOptions.None)[0].Trim();
             if (id.Contains("YouTube", StringComparison.OrdinalIgnoreCase) || label.Equals("YouTube", StringComparison.OrdinalIgnoreCase))
             {
-                return new AppEntry { Id = id, Label = "YouTube", IconPath = Store.BrandIcon("youtube.png"), Bg = new Color(0.11f, 0.12f, 0.15f, 1f) };
+                return new AppEntry { Id = id, PackageId = pkg, Label = "YouTube", IconPath = Store.BrandIcon("youtube.png"), Bg = new Color(0.11f, 0.12f, 0.15f, 1f) };
             }
             string resolvedIcon = ResolveIcon(id, iconPath);
             var bg = new Color(0.11f, 0.13f, 0.17f, 1f);
@@ -105,7 +108,17 @@ namespace SettleRust
             else if (id.Contains("NetUno", StringComparison.OrdinalIgnoreCase)) bg = new Color(0.09f, 0.18f, 0.28f, 1f);
             else if (id.Contains("MoonLight", StringComparison.OrdinalIgnoreCase)) bg = new Color(0.13f, 0.15f, 0.22f, 1f);
             else if (id == "SettleTv01.Settle") bg = new Color(0.24f, 0.19f, 0.11f, 1f);
-            return new AppEntry { Id = id, Label = label, IconPath = resolvedIcon, Bg = bg };
+            return new AppEntry { Id = id, PackageId = pkg, Label = label, IconPath = resolvedIcon, Bg = bg };
+        }
+
+        public bool CanUninstall(AppEntry app)
+        {
+            if (app == null || app.Kind != "app" || string.IsNullOrEmpty(app.Id)) return false;
+            if (app.Id == VetroClient.NativeAppId) return false;
+            if (app.Id.Contains("vetro", StringComparison.OrdinalIgnoreCase)) return false;
+            if (Preloaded.Contains(app.Id)) return false;
+            if (app.Id.StartsWith("com.samsung.", StringComparison.OrdinalIgnoreCase) || app.Id.StartsWith("org.tizen.", StringComparison.OrdinalIgnoreCase)) return false;
+            return StoreIdRe.IsMatch(app.Id);
         }
 
         private static string ResolveIcon(string id, string reported)
@@ -220,16 +233,17 @@ namespace SettleRust
         public async Task<bool> LaunchInVelvetAsync(MediaItem item)
         {
             if (item == null) return Launch("VelvetTV01.Velvet");
-            var mediaId = (item.Type == "tv" ? "series:" : "movie:") + item.Tmdb;
+            var mediaId = item.Type == "live" && !string.IsNullOrEmpty(item.LiveId)
+                ? "live_sports:" + item.LiveId
+                : (item.Type == "tv" ? "series:" : "movie:") + item.Tmdb;
             // 1. Notify Velvet PC server (/api/v1/deeplink) if pcUrl is configured
             try
             {
                 if (!string.IsNullOrWhiteSpace(_cfg.PcUrl) && Uri.TryCreate(_cfg.PcUrl, UriKind.Absolute, out var pcUri) && !string.IsNullOrEmpty(pcUri.Host))
                 {
-                    using var http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(900) };
                     var payload = JsonSerializer.Serialize(new { media_id = mediaId, title = item.Title ?? "", type = item.Type ?? "movie", tmdb = item.Tmdb });
                     using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-                    await http.PostAsync($"http://{pcUri.Host}:7421/api/v1/deeplink", content);
+                    await SharedHttp.PostAsync($"http://{pcUri.Host}:7421/api/v1/deeplink", content);
                 }
             }
             catch { }

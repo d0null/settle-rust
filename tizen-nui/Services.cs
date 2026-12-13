@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -53,7 +54,9 @@ namespace SettleRust
     internal sealed class MediaItem
     {
         public int Tmdb { get; set; }
-        public string Type { get; set; } = "movie"; // "movie" | "tv"
+        public string Type { get; set; } = "movie"; // "movie" | "tv" | "live"
+        public string LiveId { get; set; } = "";
+        public string PosterUrl { get; set; } = "";
         public string Title { get; set; } = "";
         public string Year { get; set; } = "";
         public double Rating { get; set; }
@@ -75,19 +78,79 @@ namespace SettleRust
         public List<MediaItem> Items { get; set; } = new();
     }
 
+    internal sealed class ProviderCacheEntry
+    {
+        public long At { get; set; }
+        public string Badge { get; set; } = "";
+        public bool IsStreaming { get; set; }
+        public bool IsRent { get; set; }
+        public string StreamOn { get; set; } = "";
+        public string RentOn { get; set; } = "";
+    }
+
     internal sealed class DataServices
     {
         private readonly AppConfig _cfg;
         private readonly HttpClient _http;
         private readonly SemaphoreSlim _posterSem = new(4);
         private readonly SemaphoreSlim _provSem = new(4);
-        private readonly Dictionary<string, (string Badge, bool IsStreaming, bool IsRent, string StreamOn, string RentOn)> _provMem = new();
+        private readonly Dictionary<string, ProviderCacheEntry> _provMem;
+        private bool _provDirty;
+        private long _lastProvSaveMs;
 
         public DataServices(AppConfig cfg)
         {
             _cfg = cfg;
-            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+            var handler = new HttpClientHandler
+            {
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            };
+            _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(10) };
             _http.DefaultRequestHeaders.UserAgent.ParseAdd("SettleNative/1.0");
+            _provMem = Store.ReadJson<Dictionary<string, ProviderCacheEntry>>("cache_providers.json") ?? new();
+        }
+
+        public void ApplyCachedProviders(List<MediaItem> items)
+        {
+            if (items == null || items.Count == 0) return;
+            long now = NowMs();
+            lock (_provMem)
+            {
+                foreach (var it in items)
+                {
+                    if (it == null || it.Type == "live" || it.ProvidersLoaded) continue;
+                    var key = $"{it.Type}:{it.Tmdb}";
+                    if (_provMem.TryGetValue(key, out var hit) && now - hit.At < 24 * 3600_000L)
+                    {
+                        it.ProviderBadge = hit.Badge;
+                        it.IsStreaming = hit.IsStreaming;
+                        it.IsRent = hit.IsRent;
+                        it.StreamOn = hit.StreamOn;
+                        it.RentOn = hit.RentOn;
+                        it.ProvidersLoaded = true;
+                    }
+                }
+            }
+        }
+
+        public void FlushProviderCache(bool force = false)
+        {
+            Dictionary<string, ProviderCacheEntry> snap = null;
+            long now = NowMs();
+            lock (_provMem)
+            {
+                if (!_provDirty || (!force && now - _lastProvSaveMs < 4000)) return;
+                // Keep at most 120 recent entries
+                if (_provMem.Count > 120)
+                {
+                    foreach (var k in _provMem.OrderBy(kv => kv.Value.At).Take(_provMem.Count - 100).Select(kv => kv.Key).ToList())
+                        _provMem.Remove(k);
+                }
+                snap = new Dictionary<string, ProviderCacheEntry>(_provMem);
+                _provDirty = false;
+                _lastProvSaveMs = now;
+            }
+            if (snap != null) Store.WriteJson("cache_providers.json", snap);
         }
 
         private static string TodayKey()
@@ -390,9 +453,10 @@ namespace SettleRust
             if (item.ProvidersLoaded && !string.IsNullOrEmpty(item.ProviderBadge)) return true;
 
             var key = $"{item.Type}:{item.Tmdb}";
+            long now = NowMs();
             lock (_provMem)
             {
-                if (_provMem.TryGetValue(key, out var hit))
+                if (_provMem.TryGetValue(key, out var hit) && now - hit.At < 24 * 3600_000L)
                 {
                     item.ProviderBadge = hit.Badge;
                     item.IsStreaming = hit.IsStreaming;
@@ -410,7 +474,7 @@ namespace SettleRust
             {
                 lock (_provMem)
                 {
-                    if (_provMem.TryGetValue(key, out var hit))
+                    if (_provMem.TryGetValue(key, out var hit) && now - hit.At < 24 * 3600_000L)
                     {
                         item.ProviderBadge = hit.Badge;
                         item.IsStreaming = hit.IsStreaming;
@@ -469,7 +533,20 @@ namespace SettleRust
                 item.RentOn = rentOn;
                 item.ProvidersLoaded = true;
 
-                lock (_provMem) { _provMem[key] = (badge, isStreaming, isRent, streamOn, rentOn); }
+                lock (_provMem)
+                {
+                    _provMem[key] = new ProviderCacheEntry
+                    {
+                        At = NowMs(),
+                        Badge = badge,
+                        IsStreaming = isStreaming,
+                        IsRent = isRent,
+                        StreamOn = streamOn,
+                        RentOn = rentOn
+                    };
+                    _provDirty = true;
+                }
+                FlushProviderCache(false);
                 return true;
             }
             catch
@@ -513,17 +590,102 @@ namespace SettleRust
             };
         }
 
-        /// Downloads a TMDB poster (w342) to disk cache on demand and prunes old files (max 60).
+        /// Fetches live sports events from Velvet's local server (/live-sports/catalog) when pcUrl is configured.
+        public async Task<List<MediaItem>> RefreshLiveEventsAsync()
+        {
+            var outList = new List<MediaItem>();
+            try
+            {
+                if (string.IsNullOrWhiteSpace(_cfg.PcUrl) || !Uri.TryCreate(_cfg.PcUrl, UriKind.Absolute, out var pcUri) || string.IsNullOrEmpty(pcUri.Host))
+                    return outList;
+                using var cts = new CancellationTokenSource(4000);
+                var json = await _http.GetStringAsync($"http://{pcUri.Host}:7421/live-sports/catalog", cts.Token);
+                using var doc = JsonDocument.Parse(json);
+                if (!doc.RootElement.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
+                    return outList;
+
+                long nowMs = NowMs();
+                var events = new List<MediaItem>();
+                var channels = new List<MediaItem>();
+
+                foreach (var el in items.EnumerateArray())
+                {
+                    var id = el.TryGetProperty("id", out var idEl) ? (idEl.GetString() ?? "") : "";
+                    var name = el.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? "") : "";
+                    if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(name)) continue;
+                    var cat = el.TryGetProperty("category", out var cEl) ? (cEl.GetString() ?? "") : "";
+                    var league = el.TryGetProperty("league", out var lEl) ? (lEl.GetString() ?? "") : "";
+                    var poster = el.TryGetProperty("poster", out var pEl) ? (pEl.GetString() ?? "") : "";
+                    long startTs = 0;
+                    if (el.TryGetProperty("start_ts", out var stEl) && stEl.ValueKind == JsonValueKind.Number)
+                        startTs = stEl.GetInt64();
+
+                    bool isLive = startTs == 0 || startTs <= nowMs + 5 * 60_000;
+                    string badge;
+                    string meta;
+                    if (startTs > 0)
+                    {
+                        var localDt = DateTimeOffset.FromUnixTimeMilliseconds(startTs).UtcDateTime.AddHours(-4);
+                        int h12 = localDt.Hour % 12; if (h12 == 0) h12 = 12;
+                        string ampm = localDt.Hour >= 12 ? "PM" : "AM";
+                        badge = $"{h12}:{localDt.Minute:00} {ampm}";
+                        meta = string.IsNullOrEmpty(league) ? badge : $"{league}  ·  {badge}";
+                    }
+                    else
+                    {
+                        badge = "● LIVE";
+                        meta = string.IsNullOrEmpty(league) ? "Live channel" : $"{league}  ·  Live";
+                    }
+
+                    var item = new MediaItem
+                    {
+                        Tmdb = Math.Abs(id.GetHashCode()),
+                        Type = "live",
+                        LiveId = id,
+                        Title = name,
+                        Year = meta,
+                        Overview = string.IsNullOrEmpty(league) ? "Live event on Velvet" : $"{league} — Press OK to watch in Velvet Live Sports.",
+                        PosterUrl = poster,
+                        ProviderBadge = badge,
+                        IsStreaming = isLive,
+                        IsRent = !isLive,
+                        ProvidersLoaded = true
+                    };
+                    if (cat == "events") events.Add(item);
+                    else channels.Add(item);
+                }
+
+                outList.AddRange(events.Take(16));
+                if (outList.Count < 8) outList.AddRange(channels.Take(12 - outList.Count));
+            }
+            catch { }
+            return outList;
+        }
+
+        /// Downloads a TMDB or Live Sports poster to disk cache on demand and prunes old files (max 60).
         public async Task<string> EnsurePosterAsync(MediaItem item)
         {
-            if (item == null || string.IsNullOrEmpty(item.PosterPath)) return null;
-            var file = Path.Combine(Store.PostersDir, $"{item.Type}_{item.Tmdb}.jpg");
+            if (item == null) return null;
+            string url;
+            string file;
+            if (!string.IsNullOrEmpty(item.PosterUrl))
+            {
+                url = item.PosterUrl;
+                var ext = url.Contains(".webp", StringComparison.OrdinalIgnoreCase) ? ".webp" : ".jpg";
+                file = Path.Combine(Store.PostersDir, $"live_{Math.Abs(item.LiveId.GetHashCode())}{ext}");
+            }
+            else if (!string.IsNullOrEmpty(item.PosterPath))
+            {
+                url = "https://image.tmdb.org/t/p/w342" + item.PosterPath;
+                file = Path.Combine(Store.PostersDir, $"{item.Type}_{item.Tmdb}.jpg");
+            }
+            else return null;
+
             if (File.Exists(file)) return file;
             await _posterSem.WaitAsync();
             try
             {
                 if (File.Exists(file)) return file;
-                var url = "https://image.tmdb.org/t/p/w342" + item.PosterPath;
                 var bytes = await _http.GetByteArrayAsync(url);
                 var tmp = file + ".tmp";
                 await File.WriteAllBytesAsync(tmp, bytes);

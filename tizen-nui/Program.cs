@@ -67,13 +67,14 @@ namespace SettleRust
         private View _heroBox, _heroProvPill;
         private TextLabel _heroBadge, _heroProvLbl, _heroTitle, _heroMeta, _heroDesc;
         private View _railsWrap;
-        private readonly string[] _rowTitles = { "SERIES THIS WEEK", "MOVIES THIS WEEK", "WATCHLIST" };
-        private readonly List<MediaItem>[] _rowItems = { new(), new(), new() };
-        private readonly View[] _rowContainers = new View[3];
-        private readonly View[] _rowTracks = new View[3];
-        private readonly List<(View Card, ImageView Poster, TextLabel Fallback)>[] _rowCells = { new(), new(), new() };
+        private const int RowCount = 4;
+        private readonly string[] _rowTitles = { "SERIES THIS WEEK", "MOVIES THIS WEEK", "LIVE EVENTS", "WATCHLIST" };
+        private readonly List<MediaItem>[] _rowItems = { new(), new(), new(), new() };
+        private readonly View[] _rowContainers = new View[RowCount];
+        private readonly View[] _rowTracks = new View[RowCount];
+        private readonly List<(View Wrap, View Card, ImageView Poster, TextLabel Fallback, View TagPill, TextLabel TagLbl)>[] _rowCells = { new(), new(), new(), new() };
         private int _rowIdx;
-        private readonly int[] _railSel = new int[3];
+        private readonly int[] _railSel = new int[RowCount];
         private List<MediaItem> _watchlist = new();
 
         // Details modal
@@ -169,7 +170,11 @@ namespace SettleRust
             RebuildDock();
             _rowItems[0] = _svc.LoadCachedShows();
             _rowItems[1] = _svc.LoadCachedMovies();
-            _rowItems[2] = new List<MediaItem>(_watchlist);
+            _rowItems[2] = new List<MediaItem>();
+            _rowItems[3] = new List<MediaItem>(_watchlist);
+            _svc.ApplyCachedProviders(_rowItems[0]);
+            _svc.ApplyCachedProviders(_rowItems[1]);
+            _svc.ApplyCachedProviders(_rowItems[3]);
             BuildRailShells();
             UpdateVisualMode();
 
@@ -187,10 +192,22 @@ namespace SettleRust
             _ = BootBackgroundAsync();
         }
 
+        protected override void OnPause()
+        {
+            base.OnPause();
+            // Zero background CPU & release decoded rail poster GPU textures while another app is active
+            try { _clockTimer?.Stop(); } catch { }
+            try { _bgPollTimer?.Stop(); } catch { }
+            _svc.FlushProviderCache(true);
+            ReleaseRailTextures(-1);
+        }
+
         protected override void OnResume()
         {
             base.OnResume();
             UpdateClock();
+            try { _clockTimer?.Start(); } catch { }
+            try { _bgPollTimer?.Start(); } catch { }
             // Return cleanly to dock on Home press
             if (_zone != Zone.Dock)
             {
@@ -205,6 +222,22 @@ namespace SettleRust
                 var (wp, wm) = await _svc.RefreshWallpaperAsync(false);
                 if (wp != null) OnUi(() => ApplyWallpaper(wp, wm));
             });
+        }
+
+        private void ReleaseRailTextures(int keepRow)
+        {
+            for (int r = 0; r < RowCount; r++)
+            {
+                if (r == keepRow) continue;
+                foreach (var c in _rowCells[r])
+                {
+                    if (!string.IsNullOrEmpty(c.Poster.ResourceUrl))
+                    {
+                        c.Poster.ResourceUrl = "";
+                        c.Fallback.Show();
+                    }
+                }
+            }
         }
 
         private async Task BootBackgroundAsync()
@@ -238,14 +271,31 @@ namespace SettleRust
             var (wp, wm) = await _svc.RefreshWallpaperAsync(false);
             if (wp != null) OnUi(() => ApplyWallpaper(wp, wm));
 
-            await Task.Delay(600);
-            var shows = await _svc.RefreshTrendingAsync("tv", false);
-            var movies = await _svc.RefreshTrendingAsync("movie", false);
+            await Task.Delay(350);
+            var showsTask = _svc.RefreshTrendingAsync("tv", false);
+            var moviesTask = _svc.RefreshTrendingAsync("movie", false);
+            var liveTask = _svc.RefreshLiveEventsAsync();
+            await Task.WhenAll(showsTask, moviesTask, liveTask);
+            var shows = showsTask.Result;
+            var movies = moviesTask.Result;
+            var live = liveTask.Result;
+            _svc.ApplyCachedProviders(shows);
+            _svc.ApplyCachedProviders(movies);
             OnUi(() =>
             {
-                if (shows.Count > 0) _rowItems[0] = shows;
-                if (movies.Count > 0) _rowItems[1] = movies;
-                BuildRailShells();
+                bool changed = live.Count != _rowItems[2].Count;
+                if (shows.Count > 0 && (_rowItems[0].Count != shows.Count || (_rowItems[0].Count > 0 && _rowItems[0][0].Tmdb != shows[0].Tmdb)))
+                {
+                    _rowItems[0] = shows;
+                    changed = true;
+                }
+                if (movies.Count > 0 && (_rowItems[1].Count != movies.Count || (_rowItems[1].Count > 0 && _rowItems[1][0].Tmdb != movies[0].Tmdb)))
+                {
+                    _rowItems[1] = movies;
+                    changed = true;
+                }
+                _rowItems[2] = live;
+                if (changed) BuildRailShells();
             });
         }
 
@@ -529,13 +579,13 @@ namespace SettleRust
             });
             _stage.Add(_heroBox);
 
-            _railsWrap = new View { Position2D = new Position2D(96, 956), Size2D = new Size2D(1824, 1400) };
-            for (int r = 0; r < 3; r++)
+            _railsWrap = new View { Position2D = new Position2D(96, 956), Size2D = new Size2D(1824, 1800) };
+            for (int r = 0; r < RowCount; r++)
             {
-                var box = new View { Position2D = new Position2D(0, r * 400), Size2D = new Size2D(1824, 380) };
+                var box = new View { Position2D = new Position2D(0, r * 400), Size2D = new Size2D(1824, 390) };
                 box.Add(new View { Position2D = new Position2D(0, 9), Size2D = new Size2D(13, 13), CornerRadius = 3f, BackgroundColor = C_ACC });
                 box.Add(new TextLabel(_rowTitles[r]) { Position2D = new Position2D(26, 0), Size2D = new Size2D(600, 34), PointSize = 24f, TextColor = C_T2 });
-                var track = new View { Position2D = new Position2D(0, 56), Size2D = new Size2D(3600, 310) };
+                var track = new View { Position2D = new Position2D(0, 52), Size2D = new Size2D(3600, 330) };
                 box.Add(track);
                 _railsWrap.Add(box);
                 _rowContainers[r] = box;
@@ -547,9 +597,9 @@ namespace SettleRust
         private void BuildRailShells()
         {
             int pos = 0;
-            for (int r = 0; r < 3; r++)
+            for (int r = 0; r < RowCount; r++)
             {
-                foreach (var c in _rowCells[r]) _rowTracks[r].Remove(c.Card);
+                foreach (var c in _rowCells[r]) _rowTracks[r].Remove(c.Wrap);
                 _rowCells[r].Clear();
                 var list = _rowItems[r];
                 if (list.Count == 0)
@@ -558,15 +608,20 @@ namespace SettleRust
                     continue;
                 }
                 _rowContainers[r].Show();
-                _rowContainers[r].Position2D = new Position2D(0, pos * 390);
+                _rowContainers[r].Position2D = new Position2D(0, pos * 395);
                 pos++;
 
                 for (int i = 0; i < list.Count; i++)
                 {
                     var it = list[i];
-                    var card = new View
+                    var wrap = new View
                     {
                         Position2D = new Position2D(i * 212, 8),
+                        Size2D = new Size2D(180, 312)
+                    };
+                    var card = new View
+                    {
+                        Position2D = new Position2D(0, 0),
                         Size2D = new Size2D(180, 270),
                         CornerRadius = 10f,
                         BackgroundColor = new Color(0.14f, 0.16f, 0.21f, 1f),
@@ -590,8 +645,34 @@ namespace SettleRust
                     };
                     card.Add(fb);
                     card.Add(poster);
-                    _rowTracks[r].Add(card);
-                    _rowCells[r].Add((card, poster, fb));
+
+                    var tagPill = new View
+                    {
+                        Position2D = new Position2D(0, 280),
+                        Size2D = new Size2D(180, 28),
+                        CornerRadius = 14f,
+                        BackgroundColor = new Color(1f, 1f, 1f, 0.10f),
+                        BorderlineWidth = 1f,
+                        BorderlineColor = new Color(1f, 1f, 1f, 0.16f)
+                    };
+                    var tagLbl = new TextLabel(it.ProvidersLoaded && !string.IsNullOrEmpty(it.ProviderBadge) ? it.ProviderBadge : "…")
+                    {
+                        Position2D = new Position2D(10, 0),
+                        Size2D = new Size2D(160, 28),
+                        PointSize = 14f,
+                        TextColor = C_T2,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Ellipsis = true
+                    };
+                    tagPill.Add(tagLbl);
+                    if (it.ProvidersLoaded && !string.IsNullOrEmpty(it.ProviderBadge))
+                        ApplyProviderPill(tagPill, tagLbl, it);
+
+                    wrap.Add(card);
+                    wrap.Add(tagPill);
+                    _rowTracks[r].Add(wrap);
+                    _rowCells[r].Add((wrap, card, poster, fb, tagPill, tagLbl));
                 }
                 if (_railSel[r] >= list.Count) _railSel[r] = 0;
             }
@@ -609,20 +690,40 @@ namespace SettleRust
             {
                 var item = list[i];
                 var cell = cells[i];
-                if (!string.IsNullOrEmpty(cell.Poster.ResourceUrl)) continue;
                 int idxCapture = i;
-                _ = Task.Run(async () =>
+                if (string.IsNullOrEmpty(cell.Poster.ResourceUrl))
                 {
-                    var path = await _svc.EnsurePosterAsync(item);
-                    if (path != null) OnUi(() =>
+                    _ = Task.Run(async () =>
                     {
-                        if (idxCapture < _rowCells[r].Count)
+                        var path = await _svc.EnsurePosterAsync(item);
+                        if (path != null) OnUi(() =>
                         {
-                            _rowCells[r][idxCapture].Poster.ResourceUrl = path;
-                            _rowCells[r][idxCapture].Fallback.Hide();
+                            if (idxCapture < _rowCells[r].Count)
+                            {
+                                _rowCells[r][idxCapture].Poster.ResourceUrl = path;
+                                _rowCells[r][idxCapture].Fallback.Hide();
+                            }
+                        });
+                    });
+                }
+                if (!item.ProvidersLoaded)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        if (await _svc.EnsureWatchProvidersAsync(item))
+                        {
+                            OnUi(() =>
+                            {
+                                if (idxCapture < _rowCells[r].Count)
+                                    ApplyProviderPill(_rowCells[r][idxCapture].TagPill, _rowCells[r][idxCapture].TagLbl, item);
+                                if (_zone == Zone.Rail && _rowIdx == r && _railSel[r] == idxCapture)
+                                    ApplyProviderPill(_heroProvPill, _heroProvLbl, item);
+                                if (_zone == Zone.Details && _dtItem == item)
+                                    UpdateDetailsProviderLine(item);
+                            });
                         }
                     });
-                });
+                }
             }
         }
 
@@ -722,8 +823,8 @@ namespace SettleRust
             _sheetModal = new View { Size2D = new Size2D(1920, 1080), BackgroundColor = new Color(0f, 0f, 0f, 0.62f) };
             var panel = new View
             {
-                Position2D = new Position2D(580, 180),
-                Size2D = new Size2D(760, 720),
+                Position2D = new Position2D(580, 150),
+                Size2D = new Size2D(760, 780),
                 CornerRadius = 30f,
                 BackgroundColor = new Color(0.07f, 0.085f, 0.125f, 0.98f),
                 BorderlineWidth = 1.5f,
@@ -731,13 +832,13 @@ namespace SettleRust
             };
             _sheetTitle = new TextLabel { Position2D = new Position2D(36, 28), Size2D = new Size2D(688, 52), PointSize = 36f, TextColor = C_T1, Ellipsis = true };
             _sheetSub = new TextLabel { Position2D = new Position2D(36, 82), Size2D = new Size2D(688, 30), PointSize = 20f, TextColor = C_T2, Ellipsis = true };
-            _sheetList = new View { Position2D = new Position2D(32, 132), Size2D = new Size2D(696, 520) };
+            _sheetList = new View { Position2D = new Position2D(32, 130), Size2D = new Size2D(696, 580) };
             panel.Add(_sheetTitle);
             panel.Add(_sheetSub);
             panel.Add(_sheetList);
             panel.Add(new TextLabel("▲ / ▼ Elegir   ·   OK Confirmar   ·   Back Cancelar")
             {
-                Position2D = new Position2D(36, 668), Size2D = new Size2D(688, 30), PointSize = 18f, TextColor = C_T3
+                Position2D = new Position2D(36, 728), Size2D = new Size2D(688, 30), PointSize = 18f, TextColor = C_T3
             });
             _sheetModal.Add(panel);
             _sheetModal.Hide();
@@ -934,14 +1035,14 @@ namespace SettleRust
             {
                 int visPos = 0;
                 for (int r = 0; r < _rowIdx; r++) if (_rowItems[r].Count > 0) visPos++;
-                _railsWrap.Position2D = new Position2D(96, 480 - visPos * 390);
-                for (int r = 0; r < 3; r++) _rowContainers[r].Opacity = r < _rowIdx ? 0f : 1f;
+                _railsWrap.Position2D = new Position2D(96, 480 - visPos * 395);
+                for (int r = 0; r < RowCount; r++) _rowContainers[r].Opacity = r < _rowIdx ? 0f : 1f;
                 UpdateRailFocus();
             }
             else
             {
                 _railsWrap.Position2D = new Position2D(96, 956);
-                for (int r = 0; r < 3; r++) _rowContainers[r].Opacity = 1f;
+                for (int r = 0; r < RowCount; r++) _rowContainers[r].Opacity = 1f;
             }
             UpdateDockFocus();
         }
@@ -1012,7 +1113,9 @@ namespace SettleRust
             _railSel[_rowIdx] = sel;
             var it = list[sel];
 
-            _heroBadge.Text = (it.Type == "tv" ? "SERIES" : "MOVIE") + (it.Rating > 0 ? $"  ·  ★ {it.Rating:0.0}" : "");
+            _heroBadge.Text = it.Type == "live"
+                ? "LIVE SPORTS  ·  VELVET"
+                : (it.Type == "tv" ? "SERIES" : "MOVIE") + (it.Rating > 0 ? $"  ·  ★ {it.Rating:0.0}" : "");
             ApplyProviderPill(_heroProvPill, _heroProvLbl, it);
             _heroTitle.Text = it.Title;
             _heroMeta.Text = $"{it.Year}" + (_watchlist.Any(w => w.Tmdb == it.Tmdb && w.Type == it.Type) ? "  ·  ✓ Watchlist" : "");
@@ -1039,7 +1142,7 @@ namespace SettleRust
             int scrollX = Math.Max(0, sel - 3) * 212;
             _rowTracks[_rowIdx].Position2D = new Position2D(-scrollX, 56);
 
-            for (int r = 0; r < 3; r++)
+            for (int r = 0; r < RowCount; r++)
             {
                 for (int i = 0; i < _rowCells[r].Count; i++)
                 {
@@ -1404,6 +1507,7 @@ namespace SettleRust
                     if (dockCount > 1) _sheetOpts.Add(("remove", "✕  Quitar del Dock", "", -1));
                     _sheetOpts.Add(("add_pick", "+  Añadir otra app al Dock…", "All Apps", -1));
                     _sheetOpts.Add(("open", "▶  Abrir app", "", -1));
+                    if (_cat.CanUninstall(_sheetApp)) _sheetOpts.Add(("uninstall", "🗑  Desinstalar app…", "", -1));
                     _sheetOpts.Add(("reset", "↺  Restablecer Dock", "", -1));
                     _sheetOpts.Add(("cancel", "Cancelar", "", -1));
                 }
@@ -1413,9 +1517,17 @@ namespace SettleRust
                     if (!onDock && !full) _sheetOpts.Add(("add", "+  Añadir al Dock", "", -1));
                     if (!onDock) _sheetOpts.Add(("replace_pick", "⇄  Reemplazar una app del Dock…", "", -1));
                     if (onDock && dockCount > 1) _sheetOpts.Add(("remove", "✕  Quitar del Dock", "", -1));
+                    if (_cat.CanUninstall(_sheetApp)) _sheetOpts.Add(("uninstall", "🗑  Desinstalar app…", "", -1));
                     _sheetOpts.Add(("reset", "↺  Restablecer Dock por defecto", "", -1));
                     _sheetOpts.Add(("cancel", "Cancelar", "", -1));
                 }
+            }
+            else if (_sheetMode == "confirm_uninstall")
+            {
+                _sheetTitle.Text = $"Desinstalar {_sheetApp.Label}?";
+                _sheetSub.Text = "Se borrará la app y sus datos del TV. No se puede deshacer.";
+                _sheetOpts.Add(("cancel", "Cancelar", "Seguro", -1));
+                _sheetOpts.Add(("uninstall_ok", $"🗑  Sí, desinstalar {_sheetApp.Label}", "", -1));
             }
             else
             {
@@ -1514,6 +1626,18 @@ namespace SettleRust
                         ShowToast($"{_sheetApp.Label} puesta en posición {opt.Index + 1}");
                     }
                     break;
+                case "uninstall":
+                    _sheetMode = "confirm_uninstall";
+                    _sheetSel = 0; // Cancel focused first
+                    PaintAppSheet();
+                    break;
+                case "uninstall_ok":
+                    {
+                        var targetApp = _sheetApp;
+                        CloseAppSheet();
+                        _ = RunUninstallAppAsync(targetApp);
+                    }
+                    break;
                 case "reset":
                     _cat.ResetDockToDefault();
                     RebuildDock();
@@ -1521,6 +1645,32 @@ namespace SettleRust
                     ShowToast("Dock restablecido");
                     break;
             }
+        }
+
+        private async Task RunUninstallAppAsync(AppEntry app)
+        {
+            if (app == null) return;
+            OnUi(() => ShowToast($"Desinstalando {app.Label}…"));
+            var (ok, output) = await _vetro.UninstallAppAsync(app.PackageId, app.Id);
+            await Task.Delay(500);
+            await _cat.RefreshInstalledAsync();
+            bool stillInstalled = _cat.AllApps.Any(a => a.Id == app.Id);
+            OnUi(() =>
+            {
+                if (!stillInstalled)
+                {
+                    if (_cat.IsOnDock(app.Id)) _cat.RemoveFromDock(app.Id);
+                    RebuildDock();
+                    if (_zone == Zone.Apps) OpenApps();
+                    ShowToast($"{app.Label} desinstalada");
+                }
+                else
+                {
+                    var tail = string.IsNullOrWhiteSpace(output) ? "Vetro no pudo desinstalarla" : output.Trim().Split('\n').Last().Trim();
+                    if (tail.Length > 48) tail = tail.Substring(0, 47) + "…";
+                    ShowToast($"El TV mantuvo {app.Label}: {tail}");
+                }
+            });
         }
 
         private void CancelOkHold()
@@ -1560,7 +1710,7 @@ namespace SettleRust
                                 if (!_okHeld || _zone != capturedZone) return false;
                                 _okHoldFired = true;
                                 if (capturedZone == Zone.Dock && _di < _dockEntries.Count)
-                                    OpenAppSheet(_dockEntries[_di], Zone.Dock);
+                                    StartMoveMode();
                                 else if (capturedZone == Zone.Apps && _appSel < _cat.AllApps.Count)
                                     OpenAppSheet(_cat.AllApps[_appSel], Zone.Apps);
                                 return false;
@@ -1669,7 +1819,7 @@ namespace SettleRust
             }
         }
 
-        private int FirstNonEmptyRow() { for (int r = 0; r < 3; r++) if (_rowItems[r].Count > 0) return r; return -1; }
+        private int FirstNonEmptyRow() { for (int r = 0; r < RowCount; r++) if (_rowItems[r].Count > 0) return r; return -1; }
 
         private void HandleRailKey(string k, bool isOk, bool isBack)
         {
@@ -1685,10 +1835,22 @@ namespace SettleRust
             }
             else if (k == "Down")
             {
-                for (int r = _rowIdx + 1; r < 3; r++) if (_rowItems[r].Count > 0) { _rowIdx = r; UpdateVisualMode(); break; }
+                for (int r = _rowIdx + 1; r < RowCount; r++) if (_rowItems[r].Count > 0) { _rowIdx = r; UpdateVisualMode(); break; }
             }
             else if (isBack) { _zone = Zone.Dock; UpdateVisualMode(); }
-            else if (isOk && list.Count > 0) { OpenDetails(list[_railSel[_rowIdx]], Zone.Rail); }
+            else if (isOk && list.Count > 0)
+            {
+                var picked = list[_railSel[_rowIdx]];
+                if (picked.Type == "live")
+                {
+                    ShowToast($"Opening {picked.Title} in Velvet…");
+                    _ = _cat.LaunchInVelvetAsync(picked);
+                }
+                else
+                {
+                    OpenDetails(picked, Zone.Rail);
+                }
+            }
         }
 
         private void HandleDetailsKey(string k, bool isOk, bool isBack)
@@ -1706,7 +1868,7 @@ namespace SettleRust
                     if (idx >= 0) { _watchlist.RemoveAt(idx); ShowToast("Removed from Watchlist"); }
                     else { _watchlist.Insert(0, _dtItem); ShowToast("Added to Watchlist"); }
                     _svc.SaveWatchlist(_watchlist);
-                    _rowItems[2] = new List<MediaItem>(_watchlist);
+                    _rowItems[3] = new List<MediaItem>(_watchlist);
                     BuildRailShells();
                     UpdateDetailsButtons();
                 }
@@ -1802,7 +1964,8 @@ namespace SettleRust
                 {
                     var s = await _svc.RefreshTrendingAsync("tv", true);
                     var m = await _svc.RefreshTrendingAsync("movie", true);
-                    OnUi(() => { _rowItems[0] = s; _rowItems[1] = m; BuildRailShells(); ShowToast("Picks refreshed!"); });
+                    var lv = await _svc.RefreshLiveEventsAsync();
+                    OnUi(() => { _rowItems[0] = s; _rowItems[1] = m; _rowItems[2] = lv; BuildRailShells(); ShowToast("Picks & Live Events refreshed!"); });
                 });
             }
             else if (_ccSel == 8 && isOk)

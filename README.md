@@ -1,5 +1,7 @@
 # Settle Rust
 
+![Settle Rust Home Screen](docs/preview.png)
+
 A native, ultra-fast home screen launcher for **Samsung Tizen TVs (Tizen 8 / 9 / 10)** — inspired by [Settle](https://github.com/SherrySingh03/settle), rebuilt without Chromium using **Rust (`libsettle.so`) + .NET 8 Tizen NUI (DALi GPU)**.
 
 - **~41 MB RAM** (vs ~140+ MB for Chromium-based WebView launchers)
@@ -13,11 +15,12 @@ A native, ultra-fast home screen launcher for **Samsung Tizen TVs (Tizen 8 / 9 /
 - **Ambient Home Screen:** Daily Unsplash wallpaper cached to disk, clock & date, Open-Meteo current weather + 3-day forecast, live ETH/USD & BCV tickers, optional PC Ready indicator, Surprise Me pick, and Full-Screen Clock (**▲**).
 - **Native App Dock & Hold-OK Editing:**
   - Real installed Tizen app icons + bundled icons for YouTube, All Apps, and Sources.
-  - **Hold OK (0.5 s)** or press **Blue** on any app in the Dock or All Apps to **Move** (`◀`/`▶`), **Add**, **Replace**, **Remove**, or **Reset** the dock.
-- **TMDB Discovery Rails (▼):**
-  - *Series this week*, *Movies this week*, and local *Watchlist* with lazy disk-cached posters (LRU 60).
-  - **Live Watch Providers pill** per region (*Prime Video*, *Netflix*, *YouTube · Rent*, *Not streaming*) both in the hero bar and in Details.
-  - **Deep-link launch** straight into **Nuvio** (`nuvio-legacy://` / `nuvio://`) or **Velvet** (`AppControl` + optional LAN handoff).
+  - **Hold OK (0.5 s)** on any app in the Dock to **Move** it directly (`◀`/`▶` + `OK`).
+  - **Hold OK (0.5 s)** or press **Blue** in **All Apps** to **Add**, **Replace**, **Remove**, **Uninstall** (via Vetro `/components/action`), or **Reset** the dock.
+- **TMDB Discovery & Live Events Rails (▼):**
+  - *Series this week*, *Movies this week*, optional *Live Events* (from Velvet `/live-sports/catalog` with local start times), and local *Watchlist* with disk-cached posters (LRU 60) and automatic GPU texture release in background (`OnPause`).
+  - **Live Watch Providers pill** per region (*Prime Video*, *fuboTV*, *Netflix*, *YouTube · Rent*, *Not streaming*) directly below every poster, in the hero bar, and in Details — cached to disk for instant Frame-0 display.
+  - **Deep-link launch** straight into **Nuvio** (`nuvio-legacy://` / `nuvio://`) or **Velvet** (direct movie, series, or live sports event via `AppControl` + LAN handoff).
 - **Vetro Integration (Control Center & Default Home):**
   - **Red** (or double **Play/Pause** / **Menu**): Control Center (Sleep, Brightness, Picture Mode, Sound Mode, Input Sources, RAM monitor, Refresh wallpaper/TMDB, and 1-click **Default Home Launcher** toggle via Vetro `POST /dock`).
   - **Green**: Open Apps Switcher to jump between or kill background apps.
@@ -84,7 +87,8 @@ The output package is generated at:
 | Key | Action |
 |---|---|
 | `◀` / `▶` / `OK` | Navigate Dock & launch apps |
-| **Hold `OK` (0.5 s)** or **Blue** | Move, Add, Replace, or Remove apps on the Dock |
+| **Hold `OK` (0.5 s)** on Dock | Move app position directly (`◀`/`▶` + `OK`) |
+| **Hold `OK`** or **Blue** in All Apps | Add, Replace, Remove, or Uninstall apps |
 | `▲` | Full-Screen Clock (or *Surprise me* from the last dock slot) |
 | `▼` | TMDB Series / Movies / Watchlist rails |
 | **Red** / double `Play/Pause` / `Menu` | Control Center (via Vetro) |
