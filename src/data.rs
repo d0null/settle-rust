@@ -9,10 +9,10 @@ use crate::sys::{fnv1a64, prune_cache_dir};
 use crate::time_ve::{iso_day_es_str, now_ms, today_key_ve, ve_time_12h_str};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -1423,6 +1423,72 @@ pub fn populate_derived_fields(posters_dir: &str, items: &mut [MediaItem]) {
 /* ======================== ATOMIC IMAGE DOWNLOAD + RUST GPU PRE-BAKER + PALETTE ======================== */
 
 static IMAGE_KEY_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+static FAILED_IMG_URLS: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+static PREFETCH_GEN: AtomicU64 = AtomicU64::new(0);
+
+const MAX_CONCURRENT_IMG_DOWNLOADS: usize = 4;
+const NEGATIVE_IMG_TTL_MS: i64 = 15_000;
+const MAX_FAILED_IMG_ENTRIES: usize = 128;
+
+struct GlobalImgSem {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct ImgPermit(&'static GlobalImgSem);
+
+impl Drop for ImgPermit {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = self.0.state.lock() {
+            *in_flight = in_flight.saturating_sub(1);
+            self.0.cvar.notify_one();
+        }
+    }
+}
+
+static GLOBAL_IMG_SEM: OnceLock<GlobalImgSem> = OnceLock::new();
+
+fn acquire_img_permit() -> ImgPermit {
+    let sem = GLOBAL_IMG_SEM.get_or_init(|| GlobalImgSem {
+        state: Mutex::new(0),
+        cvar: Condvar::new(),
+    });
+    let mut in_flight = sem.state.lock().unwrap_or_else(|e| e.into_inner());
+    while *in_flight >= MAX_CONCURRENT_IMG_DOWNLOADS {
+        in_flight = sem.cvar.wait(in_flight).unwrap_or_else(|e| e.into_inner());
+    }
+    *in_flight += 1;
+    ImgPermit(sem)
+}
+
+fn is_recently_failed_url(url: &str) -> bool {
+    let map = FAILED_IMG_URLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    if let Some(&ts) = guard.get(url) {
+        if now_ms().saturating_sub(ts) < NEGATIVE_IMG_TTL_MS {
+            return true;
+        }
+        guard.remove(url);
+    }
+    false
+}
+
+fn record_failed_url(url: &str) {
+    let map = FAILED_IMG_URLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return;
+    };
+    let now = now_ms();
+    if guard.len() >= MAX_FAILED_IMG_ENTRIES {
+        guard.retain(|_, &mut ts| now.saturating_sub(ts) < NEGATIVE_IMG_TTL_MS);
+        if guard.len() >= MAX_FAILED_IMG_ENTRIES {
+            guard.clear();
+        }
+    }
+    guard.insert(url.to_string(), now);
+}
 
 fn image_key_lock(base_path: &str) -> Arc<Mutex<()>> {
     let map = IMAGE_KEY_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1484,8 +1550,40 @@ pub fn ensure_image(
         return Some(res);
     }
 
-    let (code, bytes) = get_bytes(agent(), url, 6 * 1024 * 1024)?;
+    if is_recently_failed_url(url) {
+        return None;
+    }
+
+    // Enforce global 4-download concurrency ceiling across ALL ensure_image & prefetch_images_batch
+    // callers so overlapping scroll storms cannot spawn 30+ parallel HTTP/JPEG workers or spike RSS.
+    let _permit = acquire_img_permit();
+
+    // Re-check disk & negative cache after waiting for permit in case another caller just finished
+    if let Some(existing) = find_cached_image(base_path) {
+        let mut res = ImageEnsureResult {
+            path: existing.clone(),
+            ..ImageEnsureResult::default()
+        };
+        if extract_accent && existing.ends_with(".jpg") {
+            if let Some(pal) = crate::palette::extract_jpeg_palette_path(&existing) {
+                res.r = pal.accent.0;
+                res.g = pal.accent.1;
+                res.b = pal.accent.2;
+                res.has_accent = true;
+            }
+        }
+        return Some(res);
+    }
+    if is_recently_failed_url(url) {
+        return None;
+    }
+
+    let Some((code, bytes)) = get_bytes(agent(), url, 6 * 1024 * 1024) else {
+        record_failed_url(url);
+        return None;
+    };
     if !(200..300).contains(&code) || !is_valid_image_bytes(&bytes) {
+        record_failed_url(url);
         return None;
     }
     let magic = detect_image_magic(&bytes);
@@ -1916,47 +2014,120 @@ pub fn fetch_item_details(tmdb_key: &str, media_type: &str, tmdb_id: i32) -> Opt
 
 /* ======================== PARALLEL BATCH IMAGE PREFETCH + GPU PRE-BAKE ======================== */
 
+struct PrefetchJob {
+    gen: u64,
+    req: PrefetchReq,
+    posters_dir: String,
+    batch: Arc<BatchWait>,
+}
+
+struct BatchWait {
+    state: Mutex<(usize, Vec<PrefetchHit>)>,
+    cvar: Condvar,
+}
+
+impl BatchWait {
+    fn finish_one(&self, hit: Option<PrefetchHit>) {
+        if let Ok(mut g) = self.state.lock() {
+            if let Some(h) = hit {
+                g.1.push(h);
+            }
+            g.0 = g.0.saturating_sub(1);
+            if g.0 == 0 {
+                self.cvar.notify_all();
+            }
+        }
+    }
+}
+
+struct PrefetchPool {
+    queue: Mutex<VecDeque<PrefetchJob>>,
+    cvar: Condvar,
+}
+
+static PREFETCH_POOL: OnceLock<&'static PrefetchPool> = OnceLock::new();
+
+fn prefetch_pool() -> &'static PrefetchPool {
+    *PREFETCH_POOL.get_or_init(|| {
+        let pool: &'static PrefetchPool = Box::leak(Box::new(PrefetchPool {
+            queue: Mutex::new(VecDeque::new()),
+            cvar: Condvar::new(),
+        }));
+        for i in 0..MAX_CONCURRENT_IMG_DOWNLOADS {
+            let _ = std::thread::Builder::new()
+                .name(format!("st-img-{}", i))
+                .spawn(move || loop {
+                    let job = {
+                        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = pool.cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front()
+                    };
+                    if let Some(j) = job {
+                        let hit = if PREFETCH_GEN.load(Ordering::Acquire) == j.gen {
+                            let tw = if j.req.target_w > 0 { j.req.target_w as usize } else { 180 };
+                            let th = if j.req.target_h > 0 { j.req.target_h as usize } else { 270 };
+                            ensure_image(&j.req.url, &j.req.base_path, &j.posters_dir, tw, th, false)
+                                .map(|res| PrefetchHit { index: j.req.index, path: res.path })
+                        } else {
+                            None
+                        };
+                        j.batch.finish_one(hit);
+                    }
+                });
+        }
+        pool
+    })
+}
+
 pub fn prefetch_images_batch(reqs: &[PrefetchReq], posters_dir: &str) -> Vec<PrefetchHit> {
-    let hits: Mutex<Vec<PrefetchHit>> = Mutex::new(Vec::with_capacity(reqs.len()));
-    let mut pending: Vec<&PrefetchReq> = Vec::new();
+    // Supersede any older queued scroll batch immediately so stale rows stop burning sockets/RAM/threads!
+    let my_gen = PREFETCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut cached_hits: Vec<PrefetchHit> = Vec::with_capacity(reqs.len());
+    let mut pending: Vec<PrefetchReq> = Vec::new();
     for r in reqs {
         if r.url.is_empty() || r.base_path.is_empty() {
             continue;
         }
         if let Some(existing) = find_cached_image(&r.base_path) {
-            if let Ok(mut h) = hits.lock() {
-                h.push(PrefetchHit { index: r.index, path: existing });
-            }
-        } else {
-            pending.push(r);
+            cached_hits.push(PrefetchHit { index: r.index, path: existing });
+        } else if !is_recently_failed_url(&r.url) {
+            pending.push(r.clone());
         }
     }
-    if !pending.is_empty() {
-        let idx = std::sync::atomic::AtomicUsize::new(0);
-        let workers = pending.len().min(4);
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let idx_ref = &idx;
-                let hits_ref = &hits;
-                let list_ref = &pending;
-                s.spawn(move || loop {
-                    let i = idx_ref.fetch_add(1, Ordering::Relaxed);
-                    if i >= list_ref.len() {
-                        break;
-                    }
-                    let req = list_ref[i];
-                    let tw = if req.target_w > 0 { req.target_w as usize } else { 180 };
-                    let th = if req.target_h > 0 { req.target_h as usize } else { 270 };
-                    if let Some(res) = ensure_image(&req.url, &req.base_path, posters_dir, tw, th, false) {
-                        if let Ok(mut h) = hits_ref.lock() {
-                            h.push(PrefetchHit { index: req.index, path: res.path });
-                        }
-                    }
-                });
-            }
-        });
+    if pending.is_empty() {
+        return cached_hits;
     }
-    hits.into_inner().unwrap_or_default()
+
+    let pool = prefetch_pool();
+    let batch = Arc::new(BatchWait {
+        state: Mutex::new((pending.len(), cached_hits)),
+        cvar: Condvar::new(),
+    });
+    let pdir = posters_dir.to_string();
+    {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // Drop all stale queued jobs from older scroll generations right now and unblock their callers!
+        while let Some(old) = q.pop_front() {
+            old.batch.finish_one(None);
+        }
+        for req in pending {
+            q.push_back(PrefetchJob {
+                gen: my_gen,
+                req,
+                posters_dir: pdir.clone(),
+                batch: batch.clone(),
+            });
+        }
+        pool.cvar.notify_all();
+    }
+
+    let mut g = batch.state.lock().unwrap_or_else(|e| e.into_inner());
+    while g.0 > 0 {
+        g = batch.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    std::mem::take(&mut g.1)
 }
 
 /* ======================== 7-THREAD PARALLEL BOOT SYNC FAN-OUT ======================== */
@@ -2071,5 +2242,103 @@ pub fn sync_all_boot(
         shows,
         movies,
         live_events: live,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn test_global_img_sem_and_negative_cache() {
+        // 1. Verify negative cache short-circuits failed URLs cleanly
+        let bad_url = "http://127.0.0.1:1/never_reachable_test_10wh.jpg";
+        assert!(!is_recently_failed_url(bad_url));
+        record_failed_url(bad_url);
+        assert!(is_recently_failed_url(bad_url));
+        let t0 = std::time::Instant::now();
+        assert!(ensure_image(bad_url, "D:\\Antigravity Temp\\tmp\\unused_neg_test", "", 180, 270, false).is_none());
+        assert!(t0.elapsed().as_millis() < 50, "negative cache should short-circuit immediately");
+
+        // 2. Verify global 4-permit semaphore enforces <= 4 concurrent in-flight HTTP downloads
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let active_s = active.clone();
+        let max_s = max_seen.clone();
+        let stop_s = stop.clone();
+
+        // Tiny valid 1x1 JPEG bytes
+        let mut tiny_jpg = Vec::new();
+        let enc = jpeg_encoder::Encoder::new(&mut tiny_jpg, 80);
+        enc.encode(&[100u8, 120, 140], 1, 1, jpeg_encoder::ColorType::Rgb).unwrap();
+        let jpg_arc = Arc::new(tiny_jpg);
+
+        listener.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            while !stop_s.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let a = active_s.clone();
+                        let m = max_s.clone();
+                        let j = jpg_arc.clone();
+                        conns.push(std::thread::spawn(move || {
+                            let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                            m.fetch_max(cur, Ordering::SeqCst);
+                            let mut buf = [0u8; 512];
+                            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                            let _ = sock.read(&mut buf);
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                j.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(&j);
+                            a.fetch_sub(1, Ordering::SeqCst);
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("settle_p7_sem_{}", now_ms()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::thread::scope(|s| {
+            for b in 0..4 {
+                let d = dir.clone();
+                s.spawn(move || {
+                    let reqs: Vec<PrefetchReq> = (0..4)
+                        .map(|i| PrefetchReq {
+                            index: i,
+                            url: format!("http://127.0.0.1:{}/b{}_{}.jpg", port, b, i),
+                            base_path: d.join(format!("p_{}_{}", b, i)).to_string_lossy().to_string(),
+                            target_w: 180,
+                            target_h: 270,
+                        })
+                        .collect();
+                    let _ = prefetch_images_batch(&reqs, "");
+                });
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let peak = max_seen.load(Ordering::SeqCst);
+        assert!(peak > 0 && peak <= MAX_CONCURRENT_IMG_DOWNLOADS, "peak inflight {} exceeded {}", peak, MAX_CONCURRENT_IMG_DOWNLOADS);
     }
 }

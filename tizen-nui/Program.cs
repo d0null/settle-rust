@@ -51,7 +51,8 @@ namespace SettleRust
         private TextLabel _fullClk, _fullDate, _fullWx, _fullCap, _fullCred;
         private Animation _wallFadeAnim, _kbAnim, _livePulseAnim;
         private bool _kbZoomed;
-        private Timer _kbTimer, _idleTimer;
+        private Timer _kbTimer, _idleTimer, _wallCleanupTimer;
+        private bool _accentApplied;
 
         // Dock & Move mode
         private View _dockWrap, _dockPill, _dockBar, _dockLabelBox;
@@ -104,6 +105,7 @@ namespace SettleRust
         private readonly View[] _rowAccDots = new View[RowCount];
         private readonly List<(View Wrap, View Card, ImageView Poster, TextLabel Fallback, View TagPill, TextLabel TagLbl)>[] _rowCells = { new(), new(), new(), new(), new() };
         private readonly bool[] _rowBuilt = new bool[RowCount];
+        private readonly int[] _rowGen = new int[RowCount];
         private bool _railsDataLoaded;
         private int _rowIdx;
         private readonly int[] _railSel = new int[RowCount];
@@ -125,6 +127,8 @@ namespace SettleRust
         private TextLabel _srchQueryLbl, _srchStatusLbl;
         private readonly List<(View Btn, TextLabel Lbl, string Key)> _srchKeyBtns = new();
         private readonly List<(View Card, ImageView Poster, TextLabel Title, TextLabel Meta)> _srchResCards = new();
+        private readonly MediaItem[] _srchSlotItems = new MediaItem[8];
+        private int _srchActiveCount;
         private List<MediaItem> _srchResults = new();
         private string _srchQuery = "";
         private bool _srchInResults;
@@ -137,6 +141,7 @@ namespace SettleRust
         // All Apps modal
         private View _appsModal, _appsGrid;
         private readonly List<(View Card, View Badge)> _appCells = new();
+        private readonly List<(ImageView Img, string Path)> _appIcons = new();
         private int _appSel;
         private int _appsBuiltVersion = -1;
 
@@ -154,6 +159,8 @@ namespace SettleRust
         private int _ccSel;
         private int _lastCcSel = -1;
         private VetroState _ccState = new();
+        private CacheStats _ccCacheStats = new();
+        private long _ccCacheStatsAtMs;
         private int _ccSceneIdx, _ccPicIdx, _ccSndIdx, _ccInpIdx;
         private static readonly (string Name, int Backlight, int PicMode, int SndMode)[] CinemaScenes =
         {
@@ -486,6 +493,7 @@ namespace SettleRust
             try { _bgPollTimer?.Stop(); } catch { }
             try { _idleTimer?.Stop(); } catch { }
             try { _bgCleanupTimer?.Stop(); } catch { }
+            try { _wallCleanupTimer?.Stop(); } catch { }
             try { _livePulseAnim?.Stop(); } catch { }
             StopKenBurns();
             try { _railFocusCts?.Cancel(); _railFocusCts?.Dispose(); _railFocusCts = null; } catch { }
@@ -494,6 +502,7 @@ namespace SettleRust
             ClearBackdropImmediate();
             if (BackWallView != null) { BackWallView.Hide(); BackWallView.Opacity = 0f; BackWallView.ResourceUrl = ""; }
             ReleaseSearchTextures();
+            ReleaseAppsTextures();
             _svc.FlushProviderCache(true);
             ReleaseRailTextures(-1);
         }
@@ -530,7 +539,8 @@ namespace SettleRust
             {
                 if (r == keepRow || r == keepRow2) continue;
                 foreach (var c in _rowCells[r])
-                    ClearImageSafe(c.Poster, c.Fallback);
+                    if (!string.IsNullOrEmpty(c.Poster.ResourceUrl))
+                        ClearImageSafe(c.Poster, c.Fallback);
             }
         }
 
@@ -816,6 +826,12 @@ namespace SettleRust
 
         private void ApplyAdaptiveAccent(Color acc)
         {
+            if (_accentApplied && _themeAcc != null &&
+                Math.Abs(_themeAcc.R - acc.R) < 0.002f &&
+                Math.Abs(_themeAcc.G - acc.G) < 0.002f &&
+                Math.Abs(_themeAcc.B - acc.B) < 0.002f)
+                return;
+            _accentApplied = true;
             _themeAcc = acc;
             if (_greetLbl != null) _greetLbl.TextColor = acc;
             if (_greetDot != null) _greetDot.BackgroundColor = acc;
@@ -1458,6 +1474,7 @@ namespace SettleRust
 
         private void BuildRailRow(int r)
         {
+            int rowGen = ++_rowGen[r];
             if (_lastFocusRow == r)
             {
                 _lastFocusRow = -1;
@@ -1474,6 +1491,8 @@ namespace SettleRust
             }
             _rowCells[r].Clear();
 
+            var cardFadePath = Store.UiAsset("card_fade.png");
+            bool hasCardFade = File.Exists(cardFadePath);
             var list = _rowItems[r];
             for (int i = 0; i < list.Count; i++)
             {
@@ -1549,6 +1568,7 @@ namespace SettleRust
                                 await Task.Delay(150);
                                 OnUi(() =>
                                 {
+                                    if (_rowGen[r] != rowGen) return;
                                     if (posterCap != null && string.IsNullOrEmpty(posterCap.ResourceUrl) && DataServices.IsValidLocalFile(urlNow))
                                         AssignPosterSafe(posterCap, fbCap, urlNow);
                                 });
@@ -1562,7 +1582,7 @@ namespace SettleRust
                             {
                                 var fresh = await _svc.EnsurePosterAsync(itemCap, large: false);
                                 if (DataServices.IsValidLocalFile(fresh))
-                                    OnUi(() => { if (posterCap != null && string.IsNullOrEmpty(posterCap.ResourceUrl)) AssignPosterSafe(posterCap, fbCap, fresh); });
+                                    OnUi(() => { if (_rowGen[r] == rowGen && posterCap != null && string.IsNullOrEmpty(posterCap.ResourceUrl)) AssignPosterSafe(posterCap, fbCap, fresh); });
                             });
                         }
                     }
@@ -1572,9 +1592,8 @@ namespace SettleRust
 
                 if (it.ProgressPct > 1 && it.ProgressPct < 98)
                 {
-                    var fadePath = Store.UiAsset("card_fade.png");
-                    if (File.Exists(fadePath))
-                        card.Add(MakeUiImage(fadePath, 0, 206, 180, 64));
+                    if (hasCardFade)
+                        card.Add(MakeUiImage(cardFadePath, 0, 206, 180, 64));
                     int fillW = Math.Clamp((int)Math.Round(160.0 * it.ProgressPct / 100.0), 8, 160);
                     var progBg = new View
                     {
@@ -1663,7 +1682,7 @@ namespace SettleRust
             if (_zone == Zone.Rail) HydrateRailPosters(_rowIdx);
         }
 
-        private void HydrateRailPosters(int r, bool allowNetwork = true)
+        private void HydrateRailPosters(int r, bool allowNetwork = true, CancellationToken ct = default)
         {
             if (r < 0 || r >= RowCount) return;
             EnsureRailRowBuilt(r);
@@ -1677,7 +1696,8 @@ namespace SettleRust
             for (int i = 0; i <= maxIdx; i++)
             {
                 if (i >= keepLo && i <= keepHi) continue;
-                ClearImageSafe(cells[i].Poster, cells[i].Fallback);
+                if (!string.IsNullOrEmpty(cells[i].Poster.ResourceUrl))
+                    ClearImageSafe(cells[i].Poster, cells[i].Fallback);
             }
             int lo = Math.Max(0, center - 2);
             int hi = Math.Min(maxIdx, center + 8);
@@ -1696,12 +1716,14 @@ namespace SettleRust
                     else anyUncached = true;
                 }
                 int idxCapture = i;
-                if (allowNetwork && !item.ProvidersLoaded)
+                if (allowNetwork && !item.ProvidersLoaded && !ct.IsCancellationRequested)
                 {
                     _ = Task.Run(async () =>
                     {
-                        if (await _svc.EnsureWatchProvidersAsync(item))
+                        if (ct.IsCancellationRequested) return;
+                        if (await _svc.EnsureWatchProvidersAsync(item, ct, priority: false))
                         {
+                            if (ct.IsCancellationRequested) return;
                             OnUi(() =>
                             {
                                 if (idxCapture < _rowItems[r].Count && _rowItems[r][idxCapture] == item && idxCapture < _rowCells[r].Count)
@@ -2126,6 +2148,24 @@ namespace SettleRust
                         a.AnimateTo(prev, "Opacity", 0f, AF_EASE_OUT);
                         a.Play();
                         _wallFadeAnim = a;
+                        // Reclaim 3.7-8.3 MB GPU VRAM from the previous full-screen wallpaper once crossfade completes
+                        if (_wallCleanupTimer == null)
+                        {
+                            _wallCleanupTimer = new Timer(520);
+                            _wallCleanupTimer.Tick += (_, __) =>
+                            {
+                                var back = BackWallView;
+                                if (back != null)
+                                {
+                                    back.Hide();
+                                    back.Opacity = 0f;
+                                    if (!string.IsNullOrEmpty(back.ResourceUrl)) back.ResourceUrl = "";
+                                }
+                                return false;
+                            };
+                        }
+                        _wallCleanupTimer.Stop();
+                        _wallCleanupTimer.Start();
                         if (_zone == Zone.Full) StartKenBurns();
                     }
                 }
@@ -2574,7 +2614,7 @@ namespace SettleRust
                     }
                     if (!it.ProvidersLoaded && !focusCts.IsCancellationRequested)
                     {
-                        if (await _svc.EnsureWatchProvidersAsync(it))
+                        if (await _svc.EnsureWatchProvidersAsync(it, focusCts.Token, priority: true))
                         {
                             OnUi(() =>
                             {
@@ -2654,8 +2694,8 @@ namespace SettleRust
                             if (freeMb is > 0 and < 160) ReleaseRailTextures(hydRow, -1);
                             else ReleaseRailTextures(hydRow, hydNext);
                         }
-                        HydrateRailPosters(hydRow, allowNetwork: true);
-                        if (hydNext >= 0) HydrateRailPosters(hydNext, allowNetwork: true);
+                        HydrateRailPosters(hydRow, allowNetwork: true, ct: hydCts.Token);
+                        if (hydNext >= 0) HydrateRailPosters(hydNext, allowNetwork: true, ct: hydCts.Token);
                     });
                 }
                 catch (OperationCanceledException) { }
@@ -2672,6 +2712,7 @@ namespace SettleRust
             ClearImageSafe(_dtPoster);
             _dtItem = null;
             ReleaseSearchTextures();
+            ReleaseAppsTextures();
             _dtModal?.Hide();
             _srchModal?.Hide();
             _appsModal?.Hide();
@@ -2722,7 +2763,7 @@ namespace SettleRust
             _ = Task.Run(async () =>
             {
                 var posterTask = _svc.EnsurePosterAsync(item, large: true);
-                var provTask = _svc.EnsureWatchProvidersAsync(item);
+                var provTask = _svc.EnsureWatchProvidersAsync(item, default, priority: true);
                 var detTask = _svc.FetchItemDetailsAsync(item);
                 var p = await posterTask;
                 if (p != null && p != existingPoster) OnUi(() => { if (_dtItem == item && _dtPoster != null) AssignPosterSafe(_dtPoster, null, p); });
@@ -2874,6 +2915,54 @@ namespace SettleRust
             _srchModal.Add(_srchStatusLbl);
             _srchResWrap = new View { Position2D = new Position2D(644, 184), Size2D = new Size2D(1196, 780) };
             _srchModal.Add(_srchResWrap);
+            // Pre-allocate reusable 8-card search pool once (0 View allocations/disposals per keystroke!)
+            const int scw = 264, sch = 356, sgx = 32, sgy = 30;
+            for (int i = 0; i < 8; i++)
+            {
+                int r = i / 4, c = i % 4;
+                var card = new View
+                {
+                    Position2D = new Position2D(c * (scw + sgx), r * (sch + sgy)),
+                    Size2D = new Size2D(scw, sch),
+                    CornerRadius = 16f,
+                    BackgroundColor = C_CARD_BG,
+                    PivotPoint = PivotPoint.Center,
+                    PositionUsesPivotPoint = false
+                };
+                var poster = new ImageView
+                {
+                    Position2D = new Position2D(0, 0),
+                    Size2D = new Size2D(scw, 286),
+                    DesiredWidth = 185,
+                    DesiredHeight = 278,
+                    SynchronousLoading = false,
+                    CornerRadius = 14f,
+                    FittingMode = FittingModeType.ScaleToFill
+                };
+                poster.Hide();
+                var sPosterCap = poster;
+                int slotCap = i;
+                sPosterCap.ResourceReady += (_, __) =>
+                {
+                    if (string.IsNullOrEmpty(sPosterCap.ResourceUrl)) { sPosterCap.Opacity = 0f; sPosterCap.Hide(); return; }
+                    if (sPosterCap.LoadingStatus == ImageView.LoadingStatusType.Ready) { sPosterCap.Show(); sPosterCap.Opacity = 1f; }
+                    else if (sPosterCap.LoadingStatus == ImageView.LoadingStatusType.Failed)
+                    {
+                        var bad = sPosterCap.ResourceUrl;
+                        sPosterCap.Opacity = 0f;
+                        sPosterCap.Hide();
+                        sPosterCap.ResourceUrl = "";
+                        var slotItem = _srchSlotItems[slotCap];
+                        if (slotItem != null) _svc.InvalidateCachedImage(slotItem, bad, isBackdrop: false);
+                    }
+                };
+                var ttl = new TextLabel("") { Position2D = new Position2D(12, 292), Size2D = new Size2D(scw - 24, 30), PointSize = 18f, TextColor = C_T1, Ellipsis = true };
+                var mt = new TextLabel("") { Position2D = new Position2D(12, 322), Size2D = new Size2D(scw - 24, 24), PointSize = 15f, TextColor = C_T2, Ellipsis = true };
+                card.Add(poster); card.Add(ttl); card.Add(mt);
+                card.Hide();
+                _srchResWrap.Add(card);
+                _srchResCards.Add((card, poster, ttl, mt));
+            }
 
             _srchModal.Add(new TextLabel("D-Pad: Escribir / Elegir   ·   ▶ Ir a resultados   ·   OK: Abrir   ·   Back: Volver")
             {
@@ -2974,76 +3063,50 @@ namespace SettleRust
         private void RenderSearchResults(string status)
         {
             if (_srchStatusLbl != null) _srchStatusLbl.Text = status;
-            ClearChildren(_srchResWrap);
-            _srchResCards.Clear();
             _srchResSel = 0;
             _lastSrchResSel = -1;
 
-            int count = Math.Min(8, _srchResults.Count);
-            const int cw = 264, ch = 356, gx = 32, gy = 30;
-            for (int i = 0; i < count; i++)
+            int count = Math.Min(_srchResCards.Count, _srchResults.Count);
+            _srchActiveCount = count;
+            for (int i = 0; i < _srchResCards.Count; i++)
             {
+                var slot = _srchResCards[i];
+                if (i >= count)
+                {
+                    _srchSlotItems[i] = null;
+                    ClearImageSafe(slot.Poster);
+                    slot.Card.Hide();
+                    continue;
+                }
                 var item = _srchResults[i];
-                int r = i / 4, c = i % 4;
-                var card = new View
-                {
-                    Position2D = new Position2D(c * (cw + gx), r * (ch + gy)),
-                    Size2D = new Size2D(cw, ch),
-                    CornerRadius = 16f,
-                    BackgroundColor = C_CARD_BG,
-                    PivotPoint = PivotPoint.Center,
-                    PositionUsesPivotPoint = false
-                };
-                var poster = new ImageView
-                {
-                    Position2D = new Position2D(0, 0),
-                    Size2D = new Size2D(cw, 286),
-                    DesiredWidth = 185,
-                    DesiredHeight = 278,
-                    SynchronousLoading = false,
-                    CornerRadius = 14f,
-                    FittingMode = FittingModeType.ScaleToFill
-                };
-                poster.Hide();
-                var sPosterCap = poster;
-                var sItemCap = item;
-                sPosterCap.ResourceReady += (_, __) =>
-                {
-                    if (string.IsNullOrEmpty(sPosterCap.ResourceUrl)) { sPosterCap.Opacity = 0f; sPosterCap.Hide(); return; }
-                    if (sPosterCap.LoadingStatus == ImageView.LoadingStatusType.Ready) { sPosterCap.Show(); sPosterCap.Opacity = 1f; }
-                    else if (sPosterCap.LoadingStatus == ImageView.LoadingStatusType.Failed)
-                    {
-                        var bad = sPosterCap.ResourceUrl;
-                        sPosterCap.Opacity = 0f;
-                        sPosterCap.Hide();
-                        sPosterCap.ResourceUrl = "";
-                        _svc.InvalidateCachedImage(sItemCap, bad, isBackdrop: false);
-                    }
-                };
-                var ttl = new TextLabel(item.Title) { Position2D = new Position2D(12, 292), Size2D = new Size2D(cw - 24, 30), PointSize = 18f, TextColor = C_T1, Ellipsis = true };
+                _srchSlotItems[i] = item;
+                slot.Title.Text = item.Title;
                 var metaStr = item.Type == "live" ? "● LIVE SPORTS" : $"{(item.Type == "tv" ? "Series" : "Movie")} · {item.Year}" + (item.Rating > 0 ? $" · ★{item.Rating:0.0}" : "");
-                var mt = new TextLabel(metaStr) { Position2D = new Position2D(12, 322), Size2D = new Size2D(cw - 24, 24), PointSize = 15f, TextColor = item.Type == "live" ? C_LIVE_DOT : C_T2, Ellipsis = true };
-                card.Add(poster); card.Add(ttl); card.Add(mt);
-                _srchResWrap.Add(card);
-                _srchResCards.Add((card, poster, ttl, mt));
+                slot.Meta.Text = metaStr;
+                slot.Meta.TextColor = item.Type == "live" ? C_LIVE_DOT : C_T2;
+                slot.Card.Scale = V_ONE;
+                slot.Card.BorderlineWidth = 0f;
+                slot.Card.BorderlineColor = C_TRANSPARENT;
+                slot.Card.Show();
 
                 int idxCap = i;
                 var existing = _svc.GetExistingPosterPath(item, preferLarge: false);
-                if (existing != null) AssignPosterSafe(poster, null, existing);
+                if (existing != null) AssignPosterSafe(slot.Poster, null, existing);
                 else
                 {
+                    ClearImageSafe(slot.Poster);
                     _ = Task.Run(async () =>
                     {
                         var p = await _svc.EnsurePosterAsync(item, large: false);
                         if (p != null) OnUi(() =>
                         {
-                            if (idxCap < _srchResCards.Count && idxCap < _srchResults.Count && _srchResults[idxCap] == item)
+                            if (idxCap < _srchActiveCount && idxCap < _srchResults.Count && _srchResults[idxCap] == item)
                                 AssignPosterSafe(_srchResCards[idxCap].Poster, null, p);
                         });
                     });
                 }
             }
-            if (_srchResCards.Count == 0 && _srchInResults) _srchInResults = false;
+            if (_srchActiveCount == 0 && _srchInResults) _srchInResults = false;
             UpdateSearchFocus();
         }
 
@@ -3075,12 +3138,12 @@ namespace SettleRust
             }
             _lastSrchKeySel = _srchInResults ? -1 : _srchKeySel;
 
-            if (_srchResCards.Count > 0)
+            if (_srchActiveCount > 0)
             {
-                _srchResSel = Math.Clamp(_srchResSel, 0, _srchResCards.Count - 1);
+                _srchResSel = Math.Clamp(_srchResSel, 0, _srchActiveCount - 1);
                 if (_lastSrchResSel == -1)
                 {
-                    for (int i = 0; i < _srchResCards.Count; i++)
+                    for (int i = 0; i < _srchActiveCount; i++)
                     {
                         bool on = _srchInResults && i == _srchResSel;
                         _srchResCards[i].Card.Scale = on ? V_SCALE_106 : V_ONE;
@@ -3090,7 +3153,7 @@ namespace SettleRust
                 }
                 else
                 {
-                    if (_lastSrchResSel >= 0 && _lastSrchResSel < _srchResCards.Count)
+                    if (_lastSrchResSel >= 0 && _lastSrchResSel < _srchActiveCount)
                     {
                         _srchResCards[_lastSrchResSel].Card.Scale = V_ONE;
                         _srchResCards[_lastSrchResSel].Card.BorderlineWidth = 0f;
@@ -3147,9 +3210,9 @@ namespace SettleRust
                     if (col > 0) { _srchResSel--; UpdateSearchFocus(); }
                     else { _srchInResults = false; _lastSrchKeySel = -1; _lastSrchResSel = -1; UpdateSearchFocus(); }
                 }
-                else if (k == "Right" && _srchResSel + 1 < _srchResCards.Count) { _srchResSel++; UpdateSearchFocus(); }
+                else if (k == "Right" && _srchResSel + 1 < _srchActiveCount) { _srchResSel++; UpdateSearchFocus(); }
                 else if (k == "Up" && _srchResSel >= 4) { _srchResSel -= 4; UpdateSearchFocus(); }
-                else if (k == "Down" && _srchResSel + 4 < _srchResCards.Count) { _srchResSel += 4; UpdateSearchFocus(); }
+                else if (k == "Down" && _srchResSel + 4 < _srchActiveCount) { _srchResSel += 4; UpdateSearchFocus(); }
                 else if (isOk && _srchResSel < _srchResults.Count)
                 {
                     var picked = _srchResults[_srchResSel];
@@ -3167,7 +3230,7 @@ namespace SettleRust
                 else if (k == "Right")
                 {
                     if (c < 5) { _srchKeySel++; UpdateSearchFocus(); }
-                    else if (_srchResCards.Count > 0) { _srchInResults = true; _lastSrchKeySel = -1; _lastSrchResSel = -1; UpdateSearchFocus(); }
+                    else if (_srchActiveCount > 0) { _srchInResults = true; _lastSrchKeySel = -1; _lastSrchResSel = -1; UpdateSearchFocus(); }
                 }
                 else if (k == "Up" && r > 0) { _srchKeySel -= 6; UpdateSearchFocus(); }
                 else if (k == "Down") { _srchKeySel = r < 5 ? _srchKeySel + 6 : (c <= 1 ? 36 : (c == 2 ? 37 : (c <= 4 ? 38 : 39))); UpdateSearchFocus(); }
@@ -3179,7 +3242,7 @@ namespace SettleRust
                 else if (k == "Right")
                 {
                     if (aIdx < 3) { _srchKeySel++; UpdateSearchFocus(); }
-                    else if (_srchResCards.Count > 0) { _srchInResults = true; _lastSrchKeySel = -1; _lastSrchResSel = -1; UpdateSearchFocus(); }
+                    else if (_srchActiveCount > 0) { _srchInResults = true; _lastSrchKeySel = -1; _lastSrchResSel = -1; UpdateSearchFocus(); }
                 }
                 else if (k == "Up") { _srchKeySel = 30 + (aIdx == 0 ? 0 : (aIdx == 1 ? 2 : (aIdx == 2 ? 3 : 5))); UpdateSearchFocus(); }
             }
@@ -3192,7 +3255,7 @@ namespace SettleRust
                 else if (key == "CLEAR") { _srchQuery = ""; }
                 else if (key == "GO")
                 {
-                    if (_srchResCards.Count > 0) { _srchInResults = true; _lastSrchKeySel = -1; _lastSrchResSel = -1; UpdateSearchFocus(); }
+                    if (_srchActiveCount > 0) { _srchInResults = true; _lastSrchKeySel = -1; _lastSrchResSel = -1; UpdateSearchFocus(); }
                     else TriggerSearchDebounced();
                     return;
                 }
@@ -3236,6 +3299,20 @@ namespace SettleRust
             UpdateVisualMode();
         }
 
+        private void ReleaseAppsTextures()
+        {
+            foreach (var ic in _appIcons)
+                if (!string.IsNullOrEmpty(ic.Img.ResourceUrl))
+                    ic.Img.ResourceUrl = "";
+        }
+
+        private void RestoreAppsTextures()
+        {
+            foreach (var ic in _appIcons)
+                if (string.IsNullOrEmpty(ic.Img.ResourceUrl) && !string.IsNullOrEmpty(ic.Path))
+                    ic.Img.ResourceUrl = ic.Path;
+        }
+
         private void OpenApps()
         {
             EnsureAppsModal();
@@ -3249,6 +3326,7 @@ namespace SettleRust
                 _appsGrid.PositionY = 154f;
                 ClearChildren(_appsGrid);
                 _appCells.Clear();
+                _appIcons.Clear();
 
                 const int cols = 6;
                 const int cw = 250, ch = 176, gx = 42, gy = 36;
@@ -3267,7 +3345,7 @@ namespace SettleRust
                     };
                     if (!string.IsNullOrEmpty(app.IconPath) && File.Exists(app.IconPath))
                     {
-                        card.Add(new ImageView(app.IconPath)
+                        var img = new ImageView(app.IconPath)
                         {
                             Position2D = new Position2D(75, 18),
                             Size2D = new Size2D(100, 92),
@@ -3275,7 +3353,9 @@ namespace SettleRust
                             DesiredHeight = 92,
                             SynchronousLoading = false,
                             FittingMode = FittingModeType.ScaleToFill
-                        });
+                        };
+                        card.Add(img);
+                        _appIcons.Add((img, app.IconPath));
                     }
                     card.Add(new TextLabel(app.Label) { Position2D = new Position2D(10, 122), Size2D = new Size2D(cw - 20, 40), PointSize = 21f, TextColor = C_T1, HorizontalAlignment = HorizontalAlignment.Center, Ellipsis = true });
                     var badge = new View { Position2D = new Position2D(cw - 32, 12), Size2D = new Size2D(20, 20), CornerRadius = 10f, BackgroundColor = C_ACC };
@@ -3288,6 +3368,7 @@ namespace SettleRust
             }
             else
             {
+                RestoreAppsTextures();
                 RefreshAppBadges();
             }
 
@@ -3408,6 +3489,14 @@ namespace SettleRust
             }
             _ = Task.Run(async () =>
             {
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                if (nowMs - _ccCacheStatsAtMs > 15_000)
+                {
+                    var cs = _svc.GetPosterCacheStats();
+                    _ccCacheStats = cs;
+                    _ccCacheStatsAtMs = nowMs;
+                    OnUi(RefreshCcValues);
+                }
                 var st = await _vetro.ReadControlStateAsync();
                 OnUi(() =>
                 {
@@ -3460,7 +3549,7 @@ namespace SettleRust
             var snds = _cfg.ControlCenter.SoundModes;
             var inps = _cfg.ControlCenter.Inputs;
             var (rssMb, localFreeMb, socTempC, upMins) = NativeRust.SysStats();
-            var cStats = _svc.GetPosterCacheStats();
+            var cStats = _ccCacheStats;
             int freeMb = _ccState.FreeMemMb > 0 ? _ccState.FreeMemMb : localFreeMb;
             if (_ccTelemetryLbl != null)
             {
@@ -4179,7 +4268,7 @@ namespace SettleRust
 
         private void HandleAppsKey(string k, bool isOk, bool isBack)
         {
-            if (isBack) { _appsModal?.Hide(); _zone = Zone.Dock; UpdateVisualMode(); return; }
+            if (isBack) { _appsModal?.Hide(); ReleaseAppsTextures(); _zone = Zone.Dock; UpdateVisualMode(); return; }
             if (k == "Left" && _appSel > 0) { _appSel--; UpdateAppsFocus(); }
             else if (k == "Right" && _appSel + 1 < _cat.AllApps.Count) { _appSel++; UpdateAppsFocus(); }
             else if (k == "Up" && _appSel >= 6) { _appSel -= 6; UpdateAppsFocus(); }

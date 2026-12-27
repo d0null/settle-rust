@@ -133,6 +133,8 @@ namespace SettleRust
         private readonly AppConfig _cfg;
         private readonly SemaphoreSlim _imgSem = new(4);
         private readonly SemaphoreSlim _provSem = new(4);
+        private readonly SemaphoreSlim _provPrioSem = new(2);
+        private readonly SemaphoreSlim _searchSem = new(1);
         private readonly ConcurrentDictionary<string, Task<string>> _inFlightImgs = new();
         private readonly ConcurrentDictionary<string, Task<bool>> _inFlightProvs = new();
 
@@ -279,25 +281,46 @@ namespace SettleRust
         public Task<MediaItem> RollSurpriseAsync() =>
             Task.Run(() => NativeRust.RollSurprise(Store.DataDir, _cfg.Keys.Tmdb));
 
-        public Task<List<MediaItem>> SearchAllAsync(string query, List<MediaItem> livePool, CancellationToken ct) =>
-            Task.Run(() => ct.IsCancellationRequested ? new List<MediaItem>() : NativeRust.SearchAll(Store.DataDir, VelvetBase(), _cfg.Keys.Tmdb, query), ct);
-
-        public async Task<bool> EnsureWatchProvidersAsync(MediaItem item)
+        public async Task<List<MediaItem>> SearchAllAsync(string query, List<MediaItem> livePool, CancellationToken ct)
         {
-            if (item == null || item.Tmdb <= 0 || item.Type == "live") return false;
+            if (ct.IsCancellationRequested) return new List<MediaItem>();
+            await _searchSem.WaitAsync(ct);
+            try
+            {
+                if (ct.IsCancellationRequested) return new List<MediaItem>();
+                return await Task.Run(() => ct.IsCancellationRequested ? new List<MediaItem>() : NativeRust.SearchAll(Store.DataDir, VelvetBase(), _cfg.Keys.Tmdb, query), ct);
+            }
+            finally { _searchSem.Release(); }
+        }
+
+        public async Task<bool> EnsureWatchProvidersAsync(MediaItem item, CancellationToken ct = default, bool priority = false)
+        {
+            if (item == null || item.Tmdb <= 0 || item.Type == "live" || ct.IsCancellationRequested) return false;
             if (item.ProvidersLoaded && !string.IsNullOrEmpty(item.ProviderBadge)) return true;
+            if (priority)
+                return await FetchProvCoreAsync(item, ct, _provPrioSem);
             var key = $"{item.Type}:{item.Tmdb}";
-            var task = _inFlightProvs.GetOrAdd(key, _ => FetchProvCoreAsync(item));
+            var task = _inFlightProvs.GetOrAdd(key, _ => FetchProvCoreAsync(item, ct, _provSem));
             try { return await task; }
+            catch (OperationCanceledException) { return false; }
             finally { _inFlightProvs.TryRemove(new KeyValuePair<string, Task<bool>>(key, task)); }
         }
 
-        private async Task<bool> FetchProvCoreAsync(MediaItem item)
+        private async Task<bool> FetchProvCoreAsync(MediaItem item, CancellationToken ct, SemaphoreSlim sem)
         {
-            await _provSem.WaitAsync();
             try
             {
-                var e = await Task.Run(() => NativeRust.FetchWatchProviders(Store.DataDir, _cfg.Keys.Tmdb, _cfg.Region, item.Type, item.Tmdb));
+                await sem.WaitAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            try
+            {
+                if (ct.IsCancellationRequested) return false;
+                if (item.ProvidersLoaded && !string.IsNullOrEmpty(item.ProviderBadge)) return true;
+                var e = await Task.Run(() => ct.IsCancellationRequested ? null : NativeRust.FetchWatchProviders(Store.DataDir, _cfg.Keys.Tmdb, _cfg.Region, item.Type, item.Tmdb));
                 if (e == null || string.IsNullOrEmpty(e.Badge)) return false;
                 item.ProviderBadge = e.Badge;
                 item.IsStreaming = e.IsStreaming;
@@ -307,7 +330,7 @@ namespace SettleRust
                 item.ProvidersLoaded = true;
                 return true;
             }
-            finally { _provSem.Release(); }
+            finally { sem.Release(); }
         }
 
         /* --- Living Art Gallery (Rust) --- */
