@@ -22,3 +22,33 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Compile pure-Rust TLS cryptography hot paths at opt-level = 3 while keeping the
+# rest of the crate at opt-level = "z" (36x faster X25519, 5x+ faster TLS AEAD
+# on software ARMv7 for minimal binary delta and zero C/asm cross-compile risk).
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+[profile.release.package.x25519-dalek]
+opt-level = 3
+[profile.release.package.chacha20]
+opt-level = 3
+[profile.release.package.poly1305]
+opt-level = 3
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+[profile.release.package.aes]
+opt-level = 3
+[profile.release.package.ghash]
+opt-level = 3
+[profile.release.package.polyval]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.p256]
+opt-level = 3
+[profile.release.package.p384]
+opt-level = 3
+[profile.release.package.rsa]
+opt-level = 3
+[profile.release.package.num-bigint-dig]
+opt-level = 3

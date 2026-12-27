@@ -1,5 +1,5 @@
 use crate::http::{
-    agent, fast_agent, get_bytes, get_text, get_text_headers, post_text, probe_url,
+    agent, fast_agent, get_bytes, get_text, get_text_headers, lan_agent, post_text, probe_url,
     read_json_file, url_encode, write_atomic, write_json_file,
 };
 use crate::imgproc::{is_valid_cached_file, is_valid_image_bytes, optimize_existing_cache, prebake_jpeg};
@@ -947,7 +947,7 @@ pub fn fetch_live_sports(data_dir: &str, velvet_base: &str) -> Vec<MediaItem> {
         return Vec::new();
     }
     let url = format!("{}/live-sports/catalog", velvet_base.trim_end_matches('/'));
-    let Some((200..=299, text)) = get_text(agent(), &url) else {
+    let Some((200..=299, text)) = get_text(lan_agent(), &url) else {
         return Vec::new();
     };
     let Ok(doc) = serde_json::from_str::<Value>(&text) else {
