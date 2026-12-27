@@ -161,6 +161,8 @@ namespace SettleRust
 
         public WatchlistToggleResult ToggleWatchlist(MediaItem item) => NativeRust.WatchlistToggle(Store.DataDir, Store.PostersDir, item);
 
+        public WatchlistDeltaResult ToggleWatchlistDelta(MediaItem item) => NativeRust.WatchlistToggleDelta(Store.DataDir, Store.PostersDir, item);
+
         public List<string> RecordSearchHistory(string query) => NativeRust.RecordSearchHistory(Store.DataDir, query);
 
         public Task<ItemDetails> FetchItemDetailsAsync(MediaItem item)
