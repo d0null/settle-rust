@@ -10,7 +10,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Single unified HTTP connection pool shared across all timeout profiles
 /// (LAN/Vetro/Velvet/TMDB/Unsplash/Open-Meteo). Per-request timeout overrides
 /// preserve `Config::can_share_pool_with` so sockets are reused across profiles
-/// instead of being fragmented across 3 separate agents.
+/// instead of being fragmented across separate agents.
 static SHARED_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 const MAX_DRAIN_BYTES: u64 = 4096;
@@ -30,7 +30,12 @@ const MAX_IDLE_AGE_SECS: u64 = 60;
 ///   under `Std` (`global = 20s`, `per_read = 4s`) instead of falsely timing out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeoutProfile {
+    LanProbe,
     Lan,
+    VetroProbe,
+    VetroCmd,
+    VetroYt,
+    VetroUninstall,
     Fast,
     Std,
     Long,
@@ -39,7 +44,12 @@ pub enum TimeoutProfile {
 impl TimeoutProfile {
     pub const fn connect(self) -> Duration {
         match self {
+            TimeoutProfile::LanProbe => Duration::from_millis(1200),
             TimeoutProfile::Lan => Duration::from_millis(1200),
+            TimeoutProfile::VetroProbe => Duration::from_millis(1500),
+            TimeoutProfile::VetroCmd => Duration::from_millis(2000),
+            TimeoutProfile::VetroYt => Duration::from_millis(2000),
+            TimeoutProfile::VetroUninstall => Duration::from_millis(2000),
             TimeoutProfile::Fast => Duration::from_millis(1200),
             TimeoutProfile::Std => Duration::from_millis(2500),
             TimeoutProfile::Long => Duration::from_millis(2000),
@@ -48,7 +58,12 @@ impl TimeoutProfile {
 
     pub const fn recv_response(self) -> Duration {
         match self {
+            TimeoutProfile::LanProbe => Duration::from_millis(1500),
             TimeoutProfile::Lan => Duration::from_millis(3000),
+            TimeoutProfile::VetroProbe => Duration::from_millis(1800),
+            TimeoutProfile::VetroCmd => Duration::from_millis(3000),
+            TimeoutProfile::VetroYt => Duration::from_millis(8000),
+            TimeoutProfile::VetroUninstall => Duration::from_millis(10000),
             TimeoutProfile::Fast => Duration::from_millis(2000),
             TimeoutProfile::Std => Duration::from_millis(6000),
             TimeoutProfile::Long => Duration::from_millis(15000),
@@ -57,7 +72,12 @@ impl TimeoutProfile {
 
     pub const fn per_read(self) -> Duration {
         match self {
+            TimeoutProfile::LanProbe => Duration::from_millis(1500),
             TimeoutProfile::Lan => Duration::from_millis(3000),
+            TimeoutProfile::VetroProbe => Duration::from_millis(1800),
+            TimeoutProfile::VetroCmd => Duration::from_millis(3000),
+            TimeoutProfile::VetroYt => Duration::from_millis(8000),
+            TimeoutProfile::VetroUninstall => Duration::from_millis(10000),
             TimeoutProfile::Fast => Duration::from_millis(2000),
             TimeoutProfile::Std => Duration::from_millis(4000),
             TimeoutProfile::Long => Duration::from_millis(10000),
@@ -66,7 +86,12 @@ impl TimeoutProfile {
 
     pub const fn global(self) -> Duration {
         match self {
-            TimeoutProfile::Lan => Duration::from_millis(8000),
+            TimeoutProfile::LanProbe => Duration::from_millis(1500),
+            TimeoutProfile::Lan => Duration::from_millis(4000),
+            TimeoutProfile::VetroProbe => Duration::from_millis(1800),
+            TimeoutProfile::VetroCmd => Duration::from_millis(3000),
+            TimeoutProfile::VetroYt => Duration::from_millis(8000),
+            TimeoutProfile::VetroUninstall => Duration::from_millis(10000),
             TimeoutProfile::Fast => Duration::from_millis(2500),
             TimeoutProfile::Std => Duration::from_millis(20000),
             TimeoutProfile::Long => Duration::from_millis(30000),
@@ -137,7 +162,7 @@ fn build_shared_agent() -> ureq::Agent {
         .timeout_per_read(Some(std.per_read()))
         .timeout_global(Some(std.global()))
         .http_status_as_error(false)
-        .user_agent("SettleRust/1.4")
+        .user_agent("SettleRust/1.7")
         .build();
     ureq::Agent::new_with_config(cfg)
 }
@@ -154,12 +179,34 @@ pub fn fast_agent() -> TimeoutProfile {
     TimeoutProfile::Fast
 }
 
+#[allow(dead_code)]
 pub fn long_agent() -> TimeoutProfile {
     TimeoutProfile::Long
 }
 
+#[allow(dead_code)]
+pub fn lan_probe_agent() -> TimeoutProfile {
+    TimeoutProfile::LanProbe
+}
+
 pub fn lan_agent() -> TimeoutProfile {
     TimeoutProfile::Lan
+}
+
+pub fn vetro_probe_agent() -> TimeoutProfile {
+    TimeoutProfile::VetroProbe
+}
+
+pub fn vetro_cmd_agent() -> TimeoutProfile {
+    TimeoutProfile::VetroCmd
+}
+
+pub fn vetro_yt_agent() -> TimeoutProfile {
+    TimeoutProfile::VetroYt
+}
+
+pub fn vetro_uninstall_agent() -> TimeoutProfile {
+    TimeoutProfile::VetroUninstall
 }
 
 fn is_retryable_get_error(err: &ureq::Error) -> bool {
@@ -275,7 +322,7 @@ fn probe_url_on(ag: &ureq::Agent, url: &str) -> bool {
     if url.trim().is_empty() {
         return false;
     }
-    match call_get_with_retry_on(ag, TimeoutProfile::Fast, url, &[]) {
+    match call_get_with_retry_on(ag, TimeoutProfile::LanProbe, url, &[]) {
         Ok(mut resp) => {
             let ok = resp.status().as_u16() < 500;
             drain_small_body(&mut resp);

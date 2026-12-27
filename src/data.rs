@@ -748,7 +748,7 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
         return VelvetHomeResult::default();
     }
     let url = format!("{}/api/v1/home", velvet_base.trim_end_matches('/'));
-    let Some((200..=299, text)) = get_text(agent(), &url) else {
+    let Some((200..=299, text)) = get_text(lan_agent(), &url) else {
         return VelvetHomeResult::default();
     };
     let Ok(doc) = serde_json::from_str::<Value>(&text) else {
@@ -2171,6 +2171,24 @@ pub fn prefetch_images_batch(reqs: &[PrefetchReq], posters_dir: &str) -> Vec<Pre
 
 /* ======================== 7-THREAD PARALLEL BOOT SYNC FAN-OUT ======================== */
 
+fn should_run_daily_opt(posters_dir: &str) -> bool {
+    if posters_dir.is_empty() {
+        return false;
+    }
+    let stamp = Path::new(posters_dir).join(".opt_stamp");
+    if let Ok(meta) = std::fs::metadata(&stamp) {
+        if let Ok(mod_t) = meta.modified() {
+            if let Ok(age) = std::time::SystemTime::now().duration_since(mod_t) {
+                if age.as_secs() < 24 * 3600 {
+                    return false;
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(&stamp, now_ms().to_string());
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sync_all_boot(
     data_dir: &str,
@@ -2187,37 +2205,54 @@ pub fn sync_all_boot(
     wall_w: i32,
     wall_h: i32,
 ) -> SyncAllResult {
-    let (weather, eth, bcv, lan_mask, gallery, mut vh, mut live, mut shows, mut movies) = std::thread::scope(|s| {
+    // Detach daily poster cache maintenance completely off the boot data critical path
+    if should_run_daily_opt(posters_dir) {
+        let pdir_bg = posters_dir.to_string();
+        let _ = std::thread::Builder::new()
+            .name("settle-opt-bg".into())
+            .spawn(move || {
+                let _ = optimize_existing_cache(&pdir_bg);
+            });
+    }
+
+    let (weather, eth, bcv, (lan_mask, mut vh, mut live), gallery, mut shows, mut movies) = std::thread::scope(|s| {
         let t_wx = s.spawn(|| fetch_weather(data_dir, lat, lon, place, tz, false));
         let t_eth = s.spawn(|| fetch_eth(data_dir, false));
         let t_bcv = s.spawn(|| fetch_bcv(data_dir, false));
-        let t_lan = s.spawn(|| probe_lan(pc_url, velvet_base));
         let t_wall = s.spawn(|| gallery_fetch(data_dir, unsplash_key, queries_json, wall_w, wall_h, false));
-        let t_vh = s.spawn(|| fetch_velvet_home(data_dir, velvet_base));
-        let t_live = s.spawn(|| fetch_live_sports(data_dir, velvet_base));
         let t_shows = s.spawn(|| fetch_tmdb_trending(data_dir, tmdb_key, "tv", false));
         let t_movies = s.spawn(|| fetch_tmdb_trending(data_dir, tmdb_key, "movie", false));
-        let t_opt = s.spawn(|| optimize_existing_cache(posters_dir));
-        let res = (
+        // Gate Velvet Home & Live Sports behind fast LAN probe so an asleep PC fails in <=1.5s
+        // instead of burning 2 x 9s (18 thread-seconds) blocking every healthy widget!
+        let t_lan_velvet = s.spawn(|| {
+            let mask = probe_lan(pc_url, velvet_base);
+            if (mask & 2) == 0 {
+                return (mask, VelvetHomeResult::default(), Vec::new());
+            }
+            let (vh_res, live_res) = std::thread::scope(|ls| {
+                let tv = ls.spawn(|| fetch_velvet_home(data_dir, velvet_base));
+                let tl = ls.spawn(|| fetch_live_sports(data_dir, velvet_base));
+                (tv.join().unwrap_or_default(), tl.join().unwrap_or_default())
+            });
+            (mask, vh_res, live_res)
+        });
+        (
             t_wx.join().ok().flatten(),
             t_eth.join().ok().flatten(),
             t_bcv.join().ok().flatten(),
-            t_lan.join().unwrap_or(0),
+            t_lan_velvet.join().unwrap_or((0, VelvetHomeResult::default(), Vec::new())),
             t_wall.join().unwrap_or_default(),
-            t_vh.join().unwrap_or_default(),
-            t_live.join().unwrap_or_default(),
             t_shows.join().unwrap_or_default(),
             t_movies.join().unwrap_or_default(),
-        );
-        let _ = t_opt.join();
-        res
+        )
     });
 
     // Apply newly harvested Velvet warm-* enrichment onto TMDB Shows & Movies before returning
     apply_enrichment_and_providers(data_dir, &mut shows);
     apply_enrichment_and_providers(data_dir, &mut movies);
 
-    // Pre-warm & GPU pre-bake first 6 posters of the top visible row in parallel inside Rust!
+    // Detach first-6 poster prefetch onto a background thread AFTER collecting metadata so a slow
+    // or hung artwork CDN can NEVER stall Weather/ETH/BCV/Velvet/TMDB boot hydration for 9-18s!
     let top_row: &[MediaItem] = if vh.ok && !vh.items.is_empty() {
         &vh.items
     } else if !shows.is_empty() {
@@ -2253,7 +2288,14 @@ pub fn sync_all_boot(
                 });
             }
         }
-        let _ = prefetch_images_batch(&reqs, posters_dir);
+        if !reqs.is_empty() {
+            let pdir_bg = posters_dir.to_string();
+            let _ = std::thread::Builder::new()
+                .name("settle-prefetch-bg".into())
+                .spawn(move || {
+                    let _ = prefetch_images_batch(&reqs, &pdir_bg);
+                });
+        }
     }
 
     populate_derived_fields(posters_dir, &mut vh.items);
