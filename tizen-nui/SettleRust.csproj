@@ -4,7 +4,8 @@
     <TargetFramework>net8.0-tizen8.0</TargetFramework>
     <RootNamespace>SettleRust</RootNamespace>
     <AssemblyName>SettleRust</AssemblyName>
-    <LangVersion>10.0</LangVersion>
+    <LangVersion>12.0</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <TpkIncludeFiles Include="..\target\armv7-unknown-linux-gnueabi\release\libsettle.so" Link="lib\libsettle.so" />

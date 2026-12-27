@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Tizen.Applications;
 
 namespace SettleRust
@@ -76,28 +77,161 @@ namespace SettleRust
         [JsonPropertyName("apps")] public List<NuvioAppCfg> Apps { get; set; } = new();
     }
 
+    internal sealed class CachedAppInfo
+    {
+        public string Id { get; set; } = "";
+        public string PackageId { get; set; } = "";
+        public string Label { get; set; } = "";
+        public string IconPath { get; set; } = "";
+    }
+
+    internal sealed class VelvetHomeResult
+    {
+        public bool Ok { get; set; }
+        public List<MediaItem> Items { get; set; } = new();
+    }
+
+    internal sealed class GalleryPhotoResult
+    {
+        public string Path { get; set; } = "";
+        public WallMeta Meta { get; set; }
+        public bool NeedsFetch { get; set; }
+    }
+
+    internal sealed class ImageEnsureResult
+    {
+        public string Path { get; set; } = "";
+        public byte R { get; set; }
+        public byte G { get; set; }
+        public byte B { get; set; }
+        public bool HasAccent { get; set; }
+    }
+
+    internal sealed class VetroActionResult
+    {
+        public bool Ok { get; set; }
+        public string Message { get; set; } = "";
+    }
+
+    internal sealed class BootSnapshot
+    {
+        public WeatherData Weather { get; set; }
+        public EthData Eth { get; set; }
+        public BcvData Bcv { get; set; }
+        public GalleryPhotoResult Gallery { get; set; }
+        public List<MediaItem> ContinueWatching { get; set; } = new();
+        public List<MediaItem> Shows { get; set; } = new();
+        public List<MediaItem> Movies { get; set; } = new();
+        public List<MediaItem> LiveEvents { get; set; } = new();
+        public List<MediaItem> Watchlist { get; set; } = new();
+    }
+
+    internal sealed class SyncAllResult
+    {
+        public WeatherData Weather { get; set; }
+        public EthData Eth { get; set; }
+        public BcvData Bcv { get; set; }
+        public bool PcOnline { get; set; }
+        public bool VelvetOnline { get; set; }
+        public GalleryPhotoResult Gallery { get; set; }
+        public bool VelvetOk { get; set; }
+        public List<MediaItem> ContinueWatching { get; set; } = new();
+        public List<MediaItem> Shows { get; set; } = new();
+        public List<MediaItem> Movies { get; set; } = new();
+        public List<MediaItem> LiveEvents { get; set; } = new();
+    }
+
+    internal sealed class ItemDetails
+    {
+        public string Tagline { get; set; } = "";
+        public string Cast { get; set; } = "";
+        public string Genres { get; set; } = "";
+        public string Certification { get; set; } = "";
+        public int RuntimeMins { get; set; }
+    }
+
+    internal sealed class PrefetchReq
+    {
+        public int Index { get; set; }
+        public string Url { get; set; } = "";
+        public string BasePath { get; set; } = "";
+        public int TargetW { get; set; }
+        public int TargetH { get; set; }
+    }
+
+    internal sealed class PrefetchHit
+    {
+        public int Index { get; set; }
+        public string Path { get; set; } = "";
+    }
+
+    internal sealed class WatchlistToggleResult
+    {
+        public bool Added { get; set; }
+        public List<MediaItem> Items { get; set; } = new();
+    }
+
+    internal sealed class CacheStats
+    {
+        public int FileCount { get; set; }
+        public int TotalKb { get; set; }
+    }
+
+    [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, WriteIndented = false)]
+    [JsonSerializable(typeof(AppConfig))]
+    [JsonSerializable(typeof(WeatherData))]
+    [JsonSerializable(typeof(EthData))]
+    [JsonSerializable(typeof(BcvData))]
+    [JsonSerializable(typeof(WallMeta))]
+    [JsonSerializable(typeof(WallGallery))]
+    [JsonSerializable(typeof(GalleryPhotoResult))]
+    [JsonSerializable(typeof(MediaItem))]
+    [JsonSerializable(typeof(MediaCache))]
+    [JsonSerializable(typeof(VelvetHomeResult))]
+    [JsonSerializable(typeof(List<MediaItem>))]
+    [JsonSerializable(typeof(ProviderCacheEntry))]
+    [JsonSerializable(typeof(ImageEnsureResult))]
+    [JsonSerializable(typeof(VetroState))]
+    [JsonSerializable(typeof(VetroActionResult))]
+    [JsonSerializable(typeof(BootSnapshot))]
+    [JsonSerializable(typeof(SyncAllResult))]
+    [JsonSerializable(typeof(ItemDetails))]
+    [JsonSerializable(typeof(List<PrefetchReq>))]
+    [JsonSerializable(typeof(List<PrefetchHit>))]
+    [JsonSerializable(typeof(WatchlistToggleResult))]
+    [JsonSerializable(typeof(CacheStats))]
+    [JsonSerializable(typeof(List<string>))]
+    [JsonSerializable(typeof(List<CachedAppInfo>))]
+    internal sealed partial class SettleJsonContext : JsonSerializerContext
+    {
+    }
+
     internal static class Store
     {
-        public static readonly JsonSerializerOptions JsonOpts = new()
-        {
-            PropertyNameCaseInsensitive = true,
-            WriteIndented = false
-        };
+        private static volatile bool _dirsEnsured;
 
         public static string ResDir => Application.Current.DirectoryInfo.Resource;
         public static string DataDir => Application.Current.DirectoryInfo.Data;
         public static string PostersDir => Path.Combine(DataDir, "posters");
 
+        private static void EnsureDirs()
+        {
+            if (_dirsEnsured) return;
+            Directory.CreateDirectory(DataDir);
+            Directory.CreateDirectory(PostersDir);
+            _dirsEnsured = true;
+        }
+
         public static AppConfig LoadConfig()
         {
             try
             {
-                Directory.CreateDirectory(DataDir);
-                Directory.CreateDirectory(PostersDir);
+                EnsureDirs();
                 var p = Path.Combine(ResDir, "config.json");
                 if (File.Exists(p))
                 {
-                    var cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(p), JsonOpts);
+                    using var fs = File.OpenRead(p);
+                    var cfg = JsonSerializer.Deserialize(fs, SettleJsonContext.Default.AppConfig);
                     if (cfg != null) return cfg;
                 }
             }
@@ -105,30 +239,35 @@ namespace SettleRust
             return new AppConfig();
         }
 
-        public static T ReadJson<T>(string fileName) where T : class
+        public static T ReadJson<T>(string fileName, JsonTypeInfo<T> typeInfo) where T : class
         {
             try
             {
                 var p = Path.Combine(DataDir, fileName);
                 if (!File.Exists(p)) return null;
-                return JsonSerializer.Deserialize<T>(File.ReadAllText(p), JsonOpts);
+                using var fs = File.OpenRead(p);
+                return JsonSerializer.Deserialize(fs, typeInfo);
             }
             catch { return null; }
         }
 
-        public static void WriteJson<T>(string fileName, T val)
+        public static void WriteJson<T>(string fileName, T val, JsonTypeInfo<T> typeInfo)
         {
             try
             {
-                Directory.CreateDirectory(DataDir);
+                EnsureDirs();
                 var p = Path.Combine(DataDir, fileName);
                 var tmp = p + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(val, JsonOpts));
+                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 4096))
+                {
+                    JsonSerializer.Serialize(fs, val, typeInfo);
+                }
                 File.Move(tmp, p, true);
             }
             catch { }
         }
 
         public static string BrandIcon(string fileName) => Path.Combine(ResDir, "brands", fileName);
+        public static string UiAsset(string fileName) => Path.Combine(ResDir, "ui", fileName);
     }
 }
