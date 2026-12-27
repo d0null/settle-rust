@@ -214,11 +214,20 @@ struct VelvetEnrich {
     has_accent: bool,
 }
 
+#[derive(Default)]
 struct ProviderStore {
     loaded_dir: String,
     map: HashMap<String, ProviderCacheEntry>,
     dirty: bool,
     last_save_ms: i64,
+    pending_append: Vec<(String, ProviderCacheEntry)>,
+    journal_lines: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProviderJournalLine {
+    k: String,
+    v: ProviderCacheEntry,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -284,19 +293,15 @@ fn live_cache() -> &'static Mutex<Vec<MediaItem>> {
 }
 
 fn prov_store() -> &'static Mutex<ProviderStore> {
-    PROV_STORE.get_or_init(|| {
-        Mutex::new(ProviderStore {
-            loaded_dir: String::new(),
-            map: HashMap::new(),
-            dirty: false,
-            last_save_ms: 0,
-        })
-    })
+    PROV_STORE.get_or_init(|| Mutex::new(ProviderStore::default()))
 }
 
 fn gallery_mem() -> &'static Mutex<Option<(String, WallGallery)>> {
     GALLERY_MEM.get_or_init(|| Mutex::new(None))
 }
+
+const MAX_PROVIDER_CACHE_ENTRIES: usize = 2000;
+const MAX_PROVIDER_JOURNAL_LINES: usize = 256;
 
 fn ensure_providers_loaded(store: &mut ProviderStore, data_dir: &str) {
     if store.loaded_dir == data_dir {
@@ -304,34 +309,98 @@ fn ensure_providers_loaded(store: &mut ProviderStore, data_dir: &str) {
     }
     let path = Path::new(data_dir).join("cache_providers.json");
     store.map = read_json_file::<HashMap<String, ProviderCacheEntry>>(&path).unwrap_or_default();
+    store.journal_lines = 0;
+    let jpath = Path::new(data_dir).join("cache_providers.ndjson");
+    if let Ok(raw) = std::fs::read_to_string(&jpath) {
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<ProviderJournalLine>(line) {
+                store.map.insert(rec.k, rec.v);
+                store.journal_lines += 1;
+            }
+        }
+    }
+    store.pending_append.clear();
     store.loaded_dir = data_dir.to_string();
     store.dirty = false;
 }
 
 pub fn flush_providers(data_dir: &str, force: bool) {
-    let snap = {
+    enum FlushWork {
+        None,
+        Append(Vec<(String, ProviderCacheEntry)>),
+        Compact(HashMap<String, ProviderCacheEntry>),
+    }
+    let work = {
         let mut st = match prov_store().lock() {
             Ok(g) => g,
             Err(_) => return,
         };
         let now = now_ms();
-        if !st.dirty || (!force && now - st.last_save_ms < 4000) {
+        if !st.dirty {
             return;
         }
-        if st.map.len() > 120 {
-            let mut entries: Vec<(String, i64)> = st.map.iter().map(|(k, v)| (k.clone(), v.at)).collect();
-            entries.sort_unstable_by_key(|e| e.1);
-            let remove_n = entries.len().saturating_sub(100);
-            for (k, _) in entries.into_iter().take(remove_n) {
-                st.map.remove(&k);
+        let need_compact = force
+            || st.journal_lines + st.pending_append.len() >= MAX_PROVIDER_JOURNAL_LINES
+            || st.map.len() > MAX_PROVIDER_CACHE_ENTRIES;
+        if !need_compact && now - st.last_save_ms < 4000 && st.pending_append.len() < 8 {
+            return;
+        }
+        if need_compact {
+            if st.map.len() > MAX_PROVIDER_CACHE_ENTRIES {
+                let mut entries: Vec<(String, i64)> = st.map.iter().map(|(k, v)| (k.clone(), v.at)).collect();
+                entries.sort_unstable_by_key(|e| e.1);
+                let remove_n = entries.len().saturating_sub(MAX_PROVIDER_CACHE_ENTRIES - 200);
+                for (k, _) in entries.into_iter().take(remove_n) {
+                    st.map.remove(&k);
+                }
+            }
+            st.pending_append.clear();
+            st.journal_lines = 0;
+            st.dirty = false;
+            st.last_save_ms = now;
+            FlushWork::Compact(st.map.clone())
+        } else {
+            let batch = std::mem::take(&mut st.pending_append);
+            st.journal_lines += batch.len();
+            st.dirty = false;
+            st.last_save_ms = now;
+            if batch.is_empty() {
+                FlushWork::None
+            } else {
+                FlushWork::Append(batch)
             }
         }
-        st.dirty = false;
-        st.last_save_ms = now;
-        st.map.clone()
     };
-    let path = Path::new(data_dir).join("cache_providers.json");
-    write_json_file(&path, &snap);
+
+    match work {
+        FlushWork::None => {}
+        FlushWork::Append(batch) => {
+            use std::io::Write;
+            let jpath = Path::new(data_dir).join("cache_providers.ndjson");
+            if let Some(p) = jpath.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&jpath) {
+                let mut buf = Vec::with_capacity(batch.len() * 140);
+                for (k, v) in batch {
+                    if let Ok(line) = serde_json::to_vec(&ProviderJournalLine { k, v }) {
+                        buf.extend_from_slice(&line);
+                        buf.push(b'\n');
+                    }
+                }
+                let _ = f.write_all(&buf);
+            }
+        }
+        FlushWork::Compact(snap) => {
+            let path = Path::new(data_dir).join("cache_providers.json");
+            if write_json_file(&path, &snap) {
+                let _ = std::fs::remove_file(Path::new(data_dir).join("cache_providers.ndjson"));
+            }
+        }
+    }
 }
 
 fn wx_label(c: i32) -> &'static str {
@@ -689,7 +758,8 @@ pub fn fetch_watch_providers(
     };
     if let Ok(mut st) = prov_store().lock() {
         ensure_providers_loaded(&mut st, data_dir);
-        st.map.insert(key, entry.clone());
+        st.map.insert(key.clone(), entry.clone());
+        st.pending_append.push((key, entry.clone()));
         st.dirty = true;
     }
     flush_providers(data_dir, false);
@@ -744,6 +814,10 @@ fn split_velvet_art(velvet_base: &str, raw: &str) -> (String, String) {
 }
 
 pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult {
+    fetch_velvet_home_inner(data_dir, velvet_base, true)
+}
+
+fn fetch_velvet_home_inner(data_dir: &str, velvet_base: &str, update_idx: bool) -> VelvetHomeResult {
     if velvet_base.trim().is_empty() {
         return VelvetHomeResult::default();
     }
@@ -970,7 +1044,9 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
         items: out_items.clone(),
     };
     write_json_file(&Path::new(data_dir).join("cache_continue.json"), &cache);
-    update_index_all(data_dir, Some(&out_items), None, None, None, None);
+    if update_idx {
+        update_index_all(data_dir, Some(&out_items), None, None, None, None);
+    }
     VelvetHomeResult {
         ok: true,
         items: out_items,
@@ -978,6 +1054,10 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
 }
 
 pub fn fetch_live_sports(data_dir: &str, velvet_base: &str) -> Vec<MediaItem> {
+    fetch_live_sports_inner(data_dir, velvet_base, true)
+}
+
+fn fetch_live_sports_inner(data_dir: &str, velvet_base: &str, update_idx: bool) -> Vec<MediaItem> {
     if velvet_base.trim().is_empty() {
         return Vec::new();
     }
@@ -1074,7 +1154,9 @@ pub fn fetch_live_sports(data_dir: &str, velvet_base: &str) -> Vec<MediaItem> {
     if let Ok(mut lc) = live_cache().lock() {
         *lc = out.clone();
     }
-    update_index_all(data_dir, None, Some(&out), None, None, None);
+    if update_idx {
+        update_index_all(data_dir, None, Some(&out), None, None, None);
+    }
     out
 }
 
@@ -1083,6 +1165,10 @@ pub fn fetch_live_sports(data_dir: &str, velvet_base: &str) -> Vec<MediaItem> {
 const SKIP_TV_GENRES: [i64; 5] = [10762, 10763, 10764, 10766, 10767];
 
 pub fn fetch_tmdb_trending(data_dir: &str, tmdb_key: &str, kind: &str, force: bool) -> Vec<MediaItem> {
+    fetch_tmdb_trending_inner(data_dir, tmdb_key, kind, force, true)
+}
+
+fn fetch_tmdb_trending_inner(data_dir: &str, tmdb_key: &str, kind: &str, force: bool, update_idx: bool) -> Vec<MediaItem> {
     let fname = if kind == "tv" { "cache_shows.json" } else { "cache_movies.json" };
     let path = Path::new(data_dir).join(fname);
     let cached = read_json_file::<MediaCache>(&path);
@@ -1162,10 +1248,12 @@ pub fn fetch_tmdb_trending(data_dir: &str, tmdb_key: &str, kind: &str, force: bo
     apply_enrichment_and_providers(data_dir, &mut items);
     let posters_dir = Path::new(data_dir).join("posters");
     populate_derived_fields(&posters_dir.to_string_lossy(), &mut items);
-    if kind == "tv" {
-        update_index_all(data_dir, None, None, None, None, Some(&items));
-    } else {
-        update_index_all(data_dir, None, None, None, Some(&items), None);
+    if update_idx {
+        if kind == "tv" {
+            update_index_all(data_dir, None, None, None, None, Some(&items));
+        } else {
+            update_index_all(data_dir, None, None, None, Some(&items), None);
+        }
     }
     items
 }
@@ -2220,8 +2308,8 @@ pub fn sync_all_boot(
         let t_eth = s.spawn(|| fetch_eth(data_dir, false));
         let t_bcv = s.spawn(|| fetch_bcv(data_dir, false));
         let t_wall = s.spawn(|| gallery_fetch(data_dir, unsplash_key, queries_json, wall_w, wall_h, false));
-        let t_shows = s.spawn(|| fetch_tmdb_trending(data_dir, tmdb_key, "tv", false));
-        let t_movies = s.spawn(|| fetch_tmdb_trending(data_dir, tmdb_key, "movie", false));
+        let t_shows = s.spawn(|| fetch_tmdb_trending_inner(data_dir, tmdb_key, "tv", false, false));
+        let t_movies = s.spawn(|| fetch_tmdb_trending_inner(data_dir, tmdb_key, "movie", false, false));
         // Gate Velvet Home & Live Sports behind fast LAN probe so an asleep PC fails in <=1.5s
         // instead of burning 2 x 9s (18 thread-seconds) blocking every healthy widget!
         let t_lan_velvet = s.spawn(|| {
@@ -2230,8 +2318,8 @@ pub fn sync_all_boot(
                 return (mask, VelvetHomeResult::default(), Vec::new());
             }
             let (vh_res, live_res) = std::thread::scope(|ls| {
-                let tv = ls.spawn(|| fetch_velvet_home(data_dir, velvet_base));
-                let tl = ls.spawn(|| fetch_live_sports(data_dir, velvet_base));
+                let tv = ls.spawn(|| fetch_velvet_home_inner(data_dir, velvet_base, false));
+                let tl = ls.spawn(|| fetch_live_sports_inner(data_dir, velvet_base, false));
                 (tv.join().unwrap_or_default(), tl.join().unwrap_or_default())
             });
             (mask, vh_res, live_res)

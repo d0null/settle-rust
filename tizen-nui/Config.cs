@@ -171,6 +171,13 @@ namespace SettleRust
         public List<MediaItem> Items { get; set; } = new();
     }
 
+    internal sealed class WatchlistDeltaResult
+    {
+        public bool Added { get; set; }
+        public MediaItem Item { get; set; }
+        public int Count { get; set; }
+    }
+
     internal sealed class CacheStats
     {
         public int FileCount { get; set; }
@@ -199,6 +206,7 @@ namespace SettleRust
     [JsonSerializable(typeof(List<PrefetchReq>))]
     [JsonSerializable(typeof(List<PrefetchHit>))]
     [JsonSerializable(typeof(WatchlistToggleResult))]
+    [JsonSerializable(typeof(WatchlistDeltaResult))]
     [JsonSerializable(typeof(CacheStats))]
     [JsonSerializable(typeof(List<string>))]
     [JsonSerializable(typeof(List<CachedAppInfo>))]

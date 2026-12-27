@@ -463,6 +463,14 @@ pub extern "C" fn settle_watchlist_toggle(data_dir: *const c_char, posters_dir: 
 }
 
 #[no_mangle]
+pub extern "C" fn settle_watchlist_toggle_delta(data_dir: *const c_char, posters_dir: *const c_char, item_json: *const c_char) -> *mut c_char {
+    let Ok(item) = serde_json::from_str::<data::MediaItem>(cstr_to_str(item_json)) else {
+        return std::ptr::null_mut();
+    };
+    to_json_c_string(&store::watchlist_toggle_delta(cstr_to_str(data_dir), cstr_to_str(posters_dir), item))
+}
+
+#[no_mangle]
 pub extern "C" fn settle_record_search_history(data_dir: *const c_char, query: *const c_char) -> *mut c_char {
     to_json_c_string(&store::record_search_history(cstr_to_str(data_dir), cstr_to_str(query)))
 }

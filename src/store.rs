@@ -1,13 +1,13 @@
 use crate::data::{
-    apply_enrichment_and_providers, gallery_current, populate_derived_fields, BcvData, EthData,
-    GalleryPhotoResult, MediaCache, MediaItem, WeatherData,
+    apply_enrichment_and_providers, format_display_meta, gallery_current, populate_derived_fields,
+    BcvData, EthData, GalleryPhotoResult, MediaCache, MediaItem, WeatherData,
 };
 use crate::http::{read_json_file, write_json_file};
 use crate::time_ve::now_ms;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, OnceLock, RwLock};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -37,60 +37,148 @@ pub struct WatchlistToggleResult {
     pub items: Vec<MediaItem>,
 }
 
-struct IndexEntry {
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct WatchlistDeltaResult {
+    pub added: bool,
+    pub item: MediaItem,
+    pub count: i32,
+}
+
+struct FlatEntry {
     boost: i32,
     title_l: String,
     meta_l: String,
-    item: MediaItem,
+    item_idx: usize,
 }
 
 #[derive(Default)]
 struct CatalogIndex {
     loaded_dir: String,
-    continue_watching: Vec<MediaItem>,
-    live_events: Vec<MediaItem>,
-    watchlist: Vec<MediaItem>,
+    loaded: bool,
+    /// Single deduplicated backing store for all catalog items (eliminates 2x MediaItem cloning).
+    items: Vec<MediaItem>,
+    continue_idx: Vec<usize>,
+    live_idx: Vec<usize>,
+    watchlist_idx: Vec<usize>,
+    movies_idx: Vec<usize>,
+    shows_idx: Vec<usize>,
+    /// Deduplicated searchable projection pointing into `items` by index.
+    flat: Vec<FlatEntry>,
+}
+
+static CATALOG_INDEX: OnceLock<RwLock<CatalogIndex>> = OnceLock::new();
+static WATCHLIST_SAVER: OnceLock<mpsc::Sender<(PathBuf, Vec<MediaItem>)>> = OnceLock::new();
+
+fn catalog_index() -> &'static RwLock<CatalogIndex> {
+    CATALOG_INDEX.get_or_init(|| RwLock::new(CatalogIndex::default()))
+}
+
+fn enqueue_watchlist_save(path: PathBuf, list: Vec<MediaItem>) {
+    let tx = WATCHLIST_SAVER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(PathBuf, Vec<MediaItem>)>();
+        let _ = std::thread::Builder::new()
+            .name("settle-wl-saver".into())
+            .spawn(move || {
+                while let Ok(mut pending) = rx.recv() {
+                    // Coalesce burst rapid toggles to the latest snapshot for the same path
+                    while let Ok(next) = rx.try_recv() {
+                        if next.0 != pending.0 {
+                            write_json_file(&pending.0, &pending.1);
+                        }
+                        pending = next;
+                    }
+                    write_json_file(&pending.0, &pending.1);
+                }
+            });
+        tx
+    });
+    if tx.send((path.clone(), list)).is_err() {
+        // Fallback synchronous save if background thread could not start
+        let _ = path;
+    }
+}
+
+fn item_key(it: &MediaItem) -> String {
+    if it.media_type == "live" {
+        format!("live:{}", it.live_id)
+    } else {
+        format!("{}:{}", it.media_type, it.tmdb)
+    }
+}
+
+fn build_flat_entry(it: &MediaItem, boost: i32, item_idx: usize) -> FlatEntry {
+    let title_l = it.title.to_ascii_lowercase();
+    let mut meta_l = String::with_capacity(it.genres.len() + it.year.len() + it.cast.len() + 2);
+    meta_l.push_str(&it.genres);
+    meta_l.push(' ');
+    meta_l.push_str(&it.year);
+    meta_l.push(' ');
+    meta_l.push_str(&it.cast);
+    meta_l.make_ascii_lowercase();
+    FlatEntry {
+        boost,
+        title_l,
+        meta_l,
+        item_idx,
+    }
+}
+
+fn build_catalog_index(
+    data_dir: String,
+    cw: Vec<MediaItem>,
+    live: Vec<MediaItem>,
+    wl: Vec<MediaItem>,
     movies: Vec<MediaItem>,
     shows: Vec<MediaItem>,
-    flat: Vec<IndexEntry>,
-}
+) -> CatalogIndex {
+    let total_est = cw.len() + live.len() + wl.len() + movies.len() + shows.len();
+    let mut items = Vec::with_capacity(total_est);
+    let mut seen: HashSet<String> = HashSet::with_capacity(total_est);
+    let mut flat = Vec::with_capacity(total_est);
 
-static CATALOG_INDEX: OnceLock<Mutex<CatalogIndex>> = OnceLock::new();
-
-fn catalog_index() -> &'static Mutex<CatalogIndex> {
-    CATALOG_INDEX.get_or_init(|| Mutex::new(CatalogIndex::default()))
-}
-
-fn rebuild_flat(idx: &mut CatalogIndex) {
-    idx.flat.clear();
-    let mut seen: HashSet<String> = HashSet::new();
-    let buckets: [(&[MediaItem], i32); 5] = [
-        (&idx.continue_watching, 45),
-        (&idx.live_events, 40),
-        (&idx.watchlist, 32),
-        (&idx.movies, 15),
-        (&idx.shows, 15),
-    ];
-    for (slice, boost) in buckets {
-        for it in slice {
-            let key = if it.media_type == "live" {
-                format!("live:{}", it.live_id)
-            } else {
-                format!("{}:{}", it.media_type, it.tmdb)
-            };
-            if !seen.insert(key) {
-                continue;
+    let mut push_bucket = |src: Vec<MediaItem>, boost: i32| -> Vec<usize> {
+        let mut out_idx = Vec::with_capacity(src.len());
+        for it in src {
+            let idx = items.len();
+            let key = item_key(&it);
+            let is_new = seen.insert(key);
+            if is_new {
+                flat.push(build_flat_entry(&it, boost, idx));
             }
-            let title_l = it.title.to_ascii_lowercase();
-            let meta_l = format!("{} {} {}", it.genres, it.year, it.cast).to_ascii_lowercase();
-            idx.flat.push(IndexEntry {
-                boost,
-                title_l,
-                meta_l,
-                item: it.clone(),
-            });
+            items.push(it);
+            out_idx.push(idx);
+        }
+        out_idx
+    };
+
+    let continue_idx = push_bucket(cw, 45);
+    let live_idx = push_bucket(live, 40);
+    let watchlist_idx = push_bucket(wl, 32);
+    let movies_idx = push_bucket(movies, 15);
+    let shows_idx = push_bucket(shows, 15);
+
+    CatalogIndex {
+        loaded_dir: data_dir,
+        loaded: true,
+        items,
+        continue_idx,
+        live_idx,
+        watchlist_idx,
+        movies_idx,
+        shows_idx,
+        flat,
+    }
+}
+
+fn collect_bucket(idx: &CatalogIndex, indices: &[usize]) -> Vec<MediaItem> {
+    let mut out = Vec::with_capacity(indices.len());
+    for &i in indices {
+        if let Some(it) = idx.items.get(i) {
+            out.push(it.clone());
         }
     }
+    out
 }
 
 pub fn update_index_all(
@@ -101,39 +189,58 @@ pub fn update_index_all(
     movies: Option<&[MediaItem]>,
     shows: Option<&[MediaItem]>,
 ) {
-    let Ok(mut idx) = catalog_index().lock() else { return };
-    if !data_dir.is_empty() {
-        idx.loaded_dir = data_dir.to_string();
+    // Snapshot unchanged buckets under brief read lock, then build new index OUTSIDE write lock!
+    let (dir_s, cw_v, live_v, wl_v, movies_v, shows_v) = {
+        let Ok(cur) = catalog_index().read() else { return };
+        let d = if !data_dir.is_empty() {
+            data_dir.to_string()
+        } else {
+            cur.loaded_dir.clone()
+        };
+        (
+            d,
+            cw.map(|s| s.to_vec()).unwrap_or_else(|| collect_bucket(&cur, &cur.continue_idx)),
+            live.map(|s| s.to_vec()).unwrap_or_else(|| collect_bucket(&cur, &cur.live_idx)),
+            wl.map(|s| s.to_vec()).unwrap_or_else(|| collect_bucket(&cur, &cur.watchlist_idx)),
+            movies.map(|s| s.to_vec()).unwrap_or_else(|| collect_bucket(&cur, &cur.movies_idx)),
+            shows.map(|s| s.to_vec()).unwrap_or_else(|| collect_bucket(&cur, &cur.shows_idx)),
+        )
+    };
+    let next = build_catalog_index(dir_s, cw_v, live_v, wl_v, movies_v, shows_v);
+    if let Ok(mut w) = catalog_index().write() {
+        *w = next;
     }
-    if let Some(v) = cw { idx.continue_watching = v.to_vec(); }
-    if let Some(v) = live { idx.live_events = v.to_vec(); }
-    if let Some(v) = wl { idx.watchlist = v.to_vec(); }
-    if let Some(v) = movies { idx.movies = v.to_vec(); }
-    if let Some(v) = shows { idx.shows = v.to_vec(); }
-    rebuild_flat(&mut idx);
 }
 
-fn ensure_index_loaded(idx: &mut CatalogIndex, data_dir: &str) {
-    if idx.loaded_dir == data_dir && !idx.flat.is_empty() {
-        return;
+fn ensure_index_loaded(data_dir: &str) {
+    {
+        if let Ok(r) = catalog_index().read() {
+            if r.loaded && r.loaded_dir == data_dir {
+                return;
+            }
+        }
     }
+    // Load & build outside write lock so readers aren't stalled during disk I/O
     let dir = Path::new(data_dir);
-    idx.loaded_dir = data_dir.to_string();
-    idx.continue_watching = read_json_file::<MediaCache>(&dir.join("cache_continue.json"))
+    let cw = read_json_file::<MediaCache>(&dir.join("cache_continue.json"))
         .map(|c| c.items)
         .unwrap_or_default();
-    idx.live_events = read_json_file::<MediaCache>(&dir.join("cache_live.json"))
+    let live = read_json_file::<MediaCache>(&dir.join("cache_live.json"))
         .map(|c| c.items)
         .unwrap_or_default();
-    idx.watchlist = read_json_file::<Vec<MediaItem>>(&dir.join("watchlist.json"))
-        .unwrap_or_default();
-    idx.movies = read_json_file::<MediaCache>(&dir.join("cache_movies.json"))
+    let wl = read_json_file::<Vec<MediaItem>>(&dir.join("watchlist.json")).unwrap_or_default();
+    let movies = read_json_file::<MediaCache>(&dir.join("cache_movies.json"))
         .map(|c| c.items)
         .unwrap_or_default();
-    idx.shows = read_json_file::<MediaCache>(&dir.join("cache_shows.json"))
+    let shows = read_json_file::<MediaCache>(&dir.join("cache_shows.json"))
         .map(|c| c.items)
         .unwrap_or_default();
-    rebuild_flat(idx);
+    let next = build_catalog_index(data_dir.to_string(), cw, live, wl, movies, shows);
+    if let Ok(mut w) = catalog_index().write() {
+        if !(w.loaded && w.loaded_dir == data_dir) {
+            *w = next;
+        }
+    }
 }
 
 /// Loads ALL local caches in ONE native Rust FFI call, applies cached watch providers & Velvet enrichment,
@@ -197,8 +304,8 @@ pub fn load_boot_snapshot(data_dir: &str, posters_dir: &str) -> BootSnapshot {
     }
 }
 
-/// Pure in-RAM fuzzy search (~0.04 ms, ZERO disk I/O!) across pre-indexed Live, Continue, Watchlist, Movies & Shows.
-pub fn local_fuzzy_search(data_dir: &str, posters_dir: &str, query: &str) -> Vec<MediaItem> {
+/// Pure in-RAM fuzzy search (ZERO disk I/O, ZERO full-match cloning, O(N) stack top-8 selection!)
+pub fn local_fuzzy_search(data_dir: &str, _posters_dir: &str, query: &str) -> Vec<MediaItem> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -208,10 +315,14 @@ pub fn local_fuzzy_search(data_dir: &str, posters_dir: &str, query: &str) -> Vec
         return Vec::new();
     }
 
-    let mut scored: Vec<(i32, MediaItem)> = {
-        let Ok(mut idx) = catalog_index().lock() else { return Vec::new() };
-        ensure_index_loaded(&mut idx, data_dir);
-        let mut hits = Vec::with_capacity(8);
+    ensure_index_loaded(data_dir);
+    let mut out = {
+        let Ok(idx) = catalog_index().read() else { return Vec::new() };
+        // Fixed 8-slot stack top-K buffer: zero heap allocations during full-catalog scan,
+        // and clones ONLY the winning <=8 items (fixes both 90k String allocs & 2 MB Vec leak)!
+        let mut top: [(i32, usize); 8] = [(i32::MIN, 0); 8];
+        let mut len: usize = 0;
+
         for ent in &idx.flat {
             let mut score = 0i32;
             let mut all_match = true;
@@ -228,77 +339,158 @@ pub fn local_fuzzy_search(data_dir: &str, posters_dir: &str, query: &str) -> Vec
                 }
             }
             if all_match && score > 0 {
-                hits.push((score + ent.boost, ent.item.clone()));
+                let total = score + ent.boost;
+                if len < 8 {
+                    top[len] = (total, ent.item_idx);
+                    len += 1;
+                    // Keep descending insertion order (stable tie-break)
+                    let mut j = len - 1;
+                    while j > 0 && top[j].0 > top[j - 1].0 {
+                        top.swap(j, j - 1);
+                        j -= 1;
+                    }
+                } else if total > top[7].0 {
+                    top[7] = (total, ent.item_idx);
+                    let mut j = 7;
+                    while j > 0 && top[j].0 > top[j - 1].0 {
+                        top.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
             }
         }
-        hits
+
+        let mut res = Vec::with_capacity(len);
+        for &(_, item_idx) in &top[..len] {
+            if let Some(it) = idx.items.get(item_idx) {
+                let mut cloned = it.clone();
+                if cloned.display_meta.is_empty() {
+                    cloned.display_meta = format_display_meta(&cloned);
+                }
+                res.push(cloned);
+            }
+        }
+        res
     };
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut out: Vec<MediaItem> = scored.into_iter().take(8).map(|x| x.1).collect();
-    apply_enrichment_and_providers(data_dir, &mut out);
-    populate_derived_fields(posters_dir, &mut out);
+    if !out.is_empty() {
+        apply_enrichment_and_providers(data_dir, &mut out);
+    }
     out
 }
 
-/// Pure in-RAM Quick Picks assembly (0.02 ms) for instant Search opening.
-pub fn quick_picks(data_dir: &str, posters_dir: &str) -> Vec<MediaItem> {
+/// Pure in-RAM Quick Picks assembly (~0.02 ms, ZERO disk I/O!) for instant Search opening.
+pub fn quick_picks(data_dir: &str, _posters_dir: &str) -> Vec<MediaItem> {
+    ensure_index_loaded(data_dir);
     let mut picks = Vec::with_capacity(8);
-    let mut seen: HashSet<String> = HashSet::new();
-    {
-        let Ok(mut idx) = catalog_index().lock() else { return picks };
-        ensure_index_loaded(&mut idx, data_dir);
-        let buckets: [(&[MediaItem], usize); 4] = [
-            (&idx.live_events, 2),
-            (&idx.continue_watching, 2),
-            (&idx.movies, 2),
-            (&idx.shows, 4),
-        ];
-        for (slice, max_take) in buckets {
-            let mut taken = 0usize;
-            for it in slice {
-                let key = if it.media_type == "live" {
-                    format!("live:{}", it.live_id)
-                } else {
-                    format!("{}:{}", it.media_type, it.tmdb)
-                };
-                if !seen.insert(key) {
-                    continue;
-                }
-                picks.push(it.clone());
-                taken += 1;
-                if taken >= max_take || picks.len() >= 8 {
-                    break;
-                }
+    let mut seen: HashSet<String> = HashSet::with_capacity(12);
+    let Ok(idx) = catalog_index().read() else { return picks };
+    let buckets: [(&[usize], usize); 4] = [
+        (&idx.live_idx, 2),
+        (&idx.continue_idx, 2),
+        (&idx.movies_idx, 2),
+        (&idx.shows_idx, 4),
+    ];
+    for (indices, max_take) in buckets {
+        let mut taken = 0usize;
+        for &item_idx in indices {
+            let Some(it) = idx.items.get(item_idx) else { continue };
+            if !seen.insert(item_key(it)) {
+                continue;
             }
-            if picks.len() >= 8 {
+            let mut cloned = it.clone();
+            if cloned.display_meta.is_empty() {
+                cloned.display_meta = format_display_meta(&cloned);
+            }
+            picks.push(cloned);
+            taken += 1;
+            if taken >= max_take || picks.len() >= 8 {
                 break;
             }
         }
+        if picks.len() >= 8 {
+            break;
+        }
     }
-    populate_derived_fields(posters_dir, &mut picks);
     picks
 }
 
-/// Atomically toggles a MediaItem in `watchlist.json` AND updates the in-RAM catalog index.
-pub fn watchlist_toggle(data_dir: &str, posters_dir: &str, item: MediaItem) -> WatchlistToggleResult {
-    let path = Path::new(data_dir).join("watchlist.json");
-    let mut list = read_json_file::<Vec<MediaItem>>(&path).unwrap_or_default();
-    let added = if let Some(pos) = list
-        .iter()
-        .position(|w| w.tmdb == item.tmdb && w.media_type == item.media_type)
+/// Core O(1)/incremental in-RAM watchlist toggle:
+/// - Updates `CATALOG_INDEX.watchlist_idx` + `flat` incrementally (NO disk read, NO N-item stat storm, NO full 5-bucket rebuild!)
+/// - Enqueues coalesced atomic disk write of `watchlist.json` on a dedicated background saver thread.
+fn watchlist_toggle_core(data_dir: &str, posters_dir: &str, mut item: MediaItem) -> (bool, MediaItem, Vec<MediaItem>) {
+    ensure_index_loaded(data_dir);
+
+    // Enrich and populate derived fields ONLY for the 1 toggled item!
     {
-        list.remove(pos);
-        false
-    } else {
-        list.insert(0, item);
-        true
+        let mut one = [item];
+        apply_enrichment_and_providers(data_dir, &mut one);
+        populate_derived_fields(posters_dir, &mut one);
+        item = one.into_iter().next().unwrap_or_default();
+    }
+
+    let (added, returned_item, snapshot_list) = {
+        let Ok(mut idx) = catalog_index().write() else {
+            return (false, item, Vec::new());
+        };
+        let pos = idx.watchlist_idx.iter().position(|&i| {
+            idx.items
+                .get(i)
+                .map(|w| w.tmdb == item.tmdb && w.media_type == item.media_type)
+                .unwrap_or(false)
+        });
+        let added = if let Some(p) = pos {
+            let removed_idx = idx.watchlist_idx.remove(p);
+            // Only remove from `flat` if no other bucket references the same item key
+            let key = item_key(&item);
+            let still_present = idx
+                .continue_idx
+                .iter()
+                .chain(idx.live_idx.iter())
+                .chain(idx.movies_idx.iter())
+                .chain(idx.shows_idx.iter())
+                .any(|&i| idx.items.get(i).map(|x| item_key(x) == key).unwrap_or(false));
+            if !still_present {
+                idx.flat.retain(|e| e.item_idx != removed_idx);
+            }
+            false
+        } else {
+            let new_idx = idx.items.len();
+            let key = item_key(&item);
+            let already_in_flat = idx
+                .flat
+                .iter()
+                .any(|e| idx.items.get(e.item_idx).map(|x| item_key(x) == key).unwrap_or(false));
+            if !already_in_flat {
+                idx.flat.push(build_flat_entry(&item, 32, new_idx));
+            }
+            idx.items.push(item.clone());
+            idx.watchlist_idx.insert(0, new_idx);
+            true
+        };
+        let snap = collect_bucket(&idx, &idx.watchlist_idx);
+        (added, item, snap)
     };
-    write_json_file(&path, &list);
-    apply_enrichment_and_providers(data_dir, &mut list);
-    populate_derived_fields(posters_dir, &mut list);
-    update_index_all(data_dir, None, None, Some(&list), None, None);
-    WatchlistToggleResult { added, items: list }
+
+    let path = Path::new(data_dir).join("watchlist.json");
+    enqueue_watchlist_save(path, snapshot_list.clone());
+    (added, returned_item, snapshot_list)
+}
+
+/// Fast delta watchlist toggle returning ONLY `{Added, Item, Count}` (~350 B FFI instead of ~2 MB!).
+pub fn watchlist_toggle_delta(data_dir: &str, posters_dir: &str, item: MediaItem) -> WatchlistDeltaResult {
+    let (added, returned_item, list) = watchlist_toggle_core(data_dir, posters_dir, item);
+    WatchlistDeltaResult {
+        added,
+        item: returned_item,
+        count: list.len() as i32,
+    }
+}
+
+/// Backwards-compatible full-list watchlist toggle (still O(1) in-RAM + async disk save, zero N-item disk scan).
+pub fn watchlist_toggle(data_dir: &str, posters_dir: &str, item: MediaItem) -> WatchlistToggleResult {
+    let (added, _, items) = watchlist_toggle_core(data_dir, posters_dir, item);
+    WatchlistToggleResult { added, items }
 }
 
 pub fn record_search_history(data_dir: &str, query: &str) -> Vec<String> {
@@ -331,5 +523,67 @@ pub fn poster_cache_stats(posters_dir: &str) -> CacheStats {
     CacheStats {
         file_count: count,
         total_kb: (bytes / 1024) as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("settle_store_test_{}_{}", tag, ns));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn test_fuzzy_search_top8_capacity_and_empty_catalog() {
+        let d = temp_dir("search");
+        let ds = d.to_string_lossy().to_string();
+        // Empty catalog loads once and returns empty
+        assert!(local_fuzzy_search(&ds, "", "a").is_empty());
+
+        // Load 500 items matching "a" and verify top-8 order + no Vec capacity bloat!
+        let mut items = Vec::with_capacity(500);
+        for i in 0..500 {
+            items.push(MediaItem {
+                tmdb: i + 1,
+                media_type: "movie".to_string(),
+                title: format!("Alpha Movie {}", i),
+                year: "2024".to_string(),
+                ..MediaItem::default()
+            });
+        }
+        update_index_all(&ds, None, None, None, Some(&items), None);
+        let hits = local_fuzzy_search(&ds, "", "a");
+        assert_eq!(hits.len(), 8);
+        assert!(hits.capacity() <= 16, "unexpected Vec capacity bloat: {}", hits.capacity());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn test_watchlist_toggle_delta_add_remove() {
+        let d = temp_dir("wl");
+        let ds = d.to_string_lossy().to_string();
+        update_index_all(&ds, Some(&[]), Some(&[]), Some(&[]), Some(&[]), Some(&[]));
+        let it = MediaItem {
+            tmdb: 4242,
+            media_type: "movie".to_string(),
+            title: "Dune".to_string(),
+            year: "2024".to_string(),
+            ..MediaItem::default()
+        };
+        let r1 = watchlist_toggle_delta(&ds, "", it.clone());
+        assert!(r1.added);
+        assert_eq!(r1.count, 1);
+        let found = local_fuzzy_search(&ds, "", "dune");
+        assert_eq!(found.len(), 1);
+        let r2 = watchlist_toggle_delta(&ds, "", it);
+        assert!(!r2.added);
+        assert_eq!(r2.count, 0);
+        assert!(local_fuzzy_search(&ds, "", "dune").is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -65,6 +65,7 @@ namespace SettleRust
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial byte* settle_local_fuzzy_search(string dataDir, string postersDir, string query);
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial byte* settle_quick_picks(string dataDir, string postersDir);
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial byte* settle_watchlist_toggle(string dataDir, string postersDir, string itemJson);
+        [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial byte* settle_watchlist_toggle_delta(string dataDir, string postersDir, string itemJson);
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial byte* settle_record_search_history(string dataDir, string query);
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial byte* settle_prefetch_batch(string reqsJson, string postersDir);
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial byte* settle_poster_cache_stats(string postersDir);
@@ -352,6 +353,17 @@ namespace SettleRust
             {
                 var json = JsonSerializer.Serialize(item, SettleJsonContext.Default.MediaItem);
                 return TakeJson(settle_watchlist_toggle(dataDir, postersDir ?? "", json), SettleJsonContext.Default.WatchlistToggleResult);
+            }
+            catch { return null; }
+        }
+
+        public static WatchlistDeltaResult WatchlistToggleDelta(string dataDir, string postersDir, MediaItem item)
+        {
+            if (!Ready || item == null) return null;
+            try
+            {
+                var json = JsonSerializer.Serialize(item, SettleJsonContext.Default.MediaItem);
+                return TakeJson(settle_watchlist_toggle_delta(dataDir, postersDir ?? "", json), SettleJsonContext.Default.WatchlistDeltaResult);
             }
             catch { return null; }
         }

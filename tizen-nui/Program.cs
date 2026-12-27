@@ -4163,11 +4163,21 @@ namespace SettleRust
                 else
                 {
                     EnsureRailsReady();
-                    var wlRes = _svc.ToggleWatchlist(_dtItem);
-                    if (wlRes != null)
+                    var wlDelta = _svc.ToggleWatchlistDelta(_dtItem);
+                    if (wlDelta != null)
                     {
-                        _watchlist = wlRes.Items ?? new List<MediaItem>();
-                        ShowToast(wlRes.Added ? "Added to Watchlist" : "Removed from Watchlist");
+                        int idx = _watchlist.FindIndex(w => w.Tmdb == _dtItem.Tmdb && w.Type == _dtItem.Type);
+                        if (wlDelta.Added)
+                        {
+                            if (idx >= 0) _watchlist.RemoveAt(idx);
+                            _watchlist.Insert(0, wlDelta.Item ?? _dtItem);
+                            ShowToast("Added to Watchlist");
+                        }
+                        else
+                        {
+                            if (idx >= 0) _watchlist.RemoveAt(idx);
+                            ShowToast("Removed from Watchlist");
+                        }
                     }
                     else
                     {
