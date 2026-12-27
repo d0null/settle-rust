@@ -22,3 +22,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Optimize image decode/encode hot loops at -O3 (+~70 KB, 1.8x-2.5x faster prebake/palette)
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.jpeg-encoder]
+opt-level = 3

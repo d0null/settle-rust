@@ -1495,6 +1495,9 @@ pub fn ensure_image(
     let (save_bytes, pal_opt) = if magic == 1 {
         let quality = if target_w >= 800 { 80 } else if target_w >= 300 { 84 } else { 82 };
         let baked = prebake_jpeg(bytes, target_w, target_h, quality, extract_accent);
+        if baked.corrupt {
+            return None;
+        }
         (baked.bytes, baked.palette)
     } else {
         (bytes, None)
