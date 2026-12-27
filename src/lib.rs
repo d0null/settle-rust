@@ -139,7 +139,19 @@ pub extern "C" fn settle_prune_cache(
 ) -> c_int {
     let dir = cstr_to_str(dir_ptr);
     if dir.is_empty() { return 0; }
-    sys::prune_cache_dir(dir, max_files, keep_files, max_bytes)
+    let n = sys::prune_cache_dir(dir, max_files, keep_files, max_bytes);
+    if n > 0 {
+        data::poster_index_clear(dir);
+    }
+    n
+}
+
+#[no_mangle]
+pub extern "C" fn settle_poster_index_invalidate(path_ptr: *const c_char) {
+    let p = cstr_to_str(path_ptr);
+    if !p.is_empty() {
+        data::poster_index_invalidate_path(p);
+    }
 }
 
 /* ======================== PALETTE & IMAGE MAGIC ======================== */

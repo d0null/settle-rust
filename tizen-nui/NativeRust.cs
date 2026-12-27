@@ -21,6 +21,7 @@ namespace SettleRust
         [LibraryImport("libsettle.so")] private static partial int settle_sys_stats(int* rssX10Out, int* availMbOut, int* socTempX10Out, int* uptimeMinsOut);
         [LibraryImport("libsettle.so")] [SuppressGCTransition] private static partial ulong settle_fnv1a64(byte* ptr, int len);
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial int settle_prune_cache(string dir, int maxFiles, int keepFiles, long maxBytes);
+        [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial void settle_poster_index_invalidate(string path);
 
         /* --- Image Magic & Palette --- */
         [LibraryImport("libsettle.so", StringMarshalling = StringMarshalling.Utf8)] private static partial int settle_detect_image_type(string path);
@@ -102,10 +103,21 @@ namespace SettleRust
 
         private static T TakeJson<T>(byte* ptr, JsonTypeInfo<T> typeInfo) where T : class
         {
-            var json = TakeString(ptr);
-            if (string.IsNullOrEmpty(json)) return null;
-            try { return JsonSerializer.Deserialize(json, typeInfo); }
+            if (ptr == null) return null;
+            try
+            {
+                var utf8 = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(ptr);
+                if (utf8.IsEmpty) return null;
+                return JsonSerializer.Deserialize(utf8, typeInfo);
+            }
             catch { return null; }
+            finally { settle_free_string(ptr); }
+        }
+
+        public static void InvalidatePosterIndex(string path)
+        {
+            if (!Ready || string.IsNullOrEmpty(path)) return;
+            try { settle_poster_index_invalidate(path); } catch { }
         }
 
         /* --- Telemetry & Time --- */
