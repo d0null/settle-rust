@@ -416,10 +416,15 @@ namespace SettleRust
         private static (string Url, string BasePath) ResolveBackdropBase(MediaItem item)
         {
             if (item == null) return (null, null);
-            if (!string.IsNullOrEmpty(item.BackdropUrl))
+            var bgUrl = !string.IsNullOrEmpty(item.BackdropUrl)
+                ? item.BackdropUrl
+                : (item.Type == "live" ? item.PosterUrl : null);
+            if (!string.IsNullOrEmpty(bgUrl))
             {
-                var key = !string.IsNullOrEmpty(item.VelvetId) ? item.VelvetId : item.BackdropUrl;
-                return (item.BackdropUrl, Path.Combine(Store.PostersDir, $"bg_{NativeRust.Fnv1a64(key):x16}"));
+                if (!string.IsNullOrEmpty(item.LiveId) && bgUrl == item.PosterUrl)
+                    return (bgUrl, Path.Combine(Store.PostersDir, $"art_{NativeRust.Fnv1a64(item.LiveId):x16}"));
+                var key = !string.IsNullOrEmpty(item.VelvetId) ? item.VelvetId : bgUrl;
+                return (bgUrl, Path.Combine(Store.PostersDir, $"bg_{NativeRust.Fnv1a64(key):x16}"));
             }
             if (!string.IsNullOrEmpty(item.BackdropPath))
                 return ($"https://image.tmdb.org/t/p/w780{item.BackdropPath}", Path.Combine(Store.PostersDir, $"bg_{item.Type}_{item.Tmdb}"));

@@ -1471,6 +1471,7 @@ fn parse_live_sports_json(text: &str, now: i64) -> Option<Vec<MediaItem>> {
                     format!("{} — Press OK to watch in Velvet Live Sports.", league)
                 },
                 poster_url: poster.to_string(),
+                backdrop_url: poster.to_string(),
                 provider_badge: badge,
                 is_streaming: is_live,
                 is_rent: !is_live,
@@ -2043,17 +2044,22 @@ pub fn populate_derived_fields(posters_dir: &str, items: &mut [MediaItem]) {
 
         stem.clear();
         if !it.backdrop_url.is_empty() {
-            let key = if !it.velvet_id.is_empty() {
-                it.velvet_id.as_str()
+            if !it.live_id.is_empty() && it.backdrop_url == it.poster_url {
+                // Live Events reuse the single cached event banner (art_<hash>) as both card & backdrop!
+                it.cached_backdrop = it.cached_poster.clone();
             } else {
-                it.backdrop_url.as_str()
-            };
-            let _ = write!(stem, "bg_{:016x}", fnv1a64(key.as_bytes()));
-            it.cached_backdrop = idx
-                .entries
-                .get(stem.as_str())
-                .map(|(_, p)| p.clone())
-                .unwrap_or_default();
+                let key = if !it.velvet_id.is_empty() {
+                    it.velvet_id.as_str()
+                } else {
+                    it.backdrop_url.as_str()
+                };
+                let _ = write!(stem, "bg_{:016x}", fnv1a64(key.as_bytes()));
+                it.cached_backdrop = idx
+                    .entries
+                    .get(stem.as_str())
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or_default();
+            }
         } else if !it.backdrop_path.is_empty() {
             let _ = write!(stem, "bg_{}_{}", it.media_type, it.tmdb);
             it.cached_backdrop = idx
@@ -2888,8 +2894,9 @@ pub fn sync_all_boot(
     apply_enrichment_and_providers(data_dir, &mut shows);
     apply_enrichment_and_providers(data_dir, &mut movies);
 
-    // Detach first-6 poster prefetch onto a background thread AFTER collecting metadata so a slow
-    // or hung artwork CDN can NEVER stall Weather/ETH/BCV/Velvet/TMDB boot hydration for 9-18s!
+    // Detach first-6 top-row + first-6 Live Events poster prefetch onto a background thread AFTER
+    // collecting metadata so slow CDNs never stall boot hydration, while Live Events banners are
+    // already cached on disk before the user scrolls down!
     let top_row: &[MediaItem] = if vh.ok && !vh.items.is_empty() {
         &vh.items
     } else if !shows.is_empty() {
@@ -2897,9 +2904,9 @@ pub fn sync_all_boot(
     } else {
         &movies
     };
-    if !posters_dir.is_empty() && !top_row.is_empty() {
-        let mut reqs = Vec::with_capacity(6);
-        for (i, it) in top_row.iter().take(6).enumerate() {
+    if !posters_dir.is_empty() && (!top_row.is_empty() || !live.is_empty()) {
+        let mut reqs = Vec::with_capacity(12);
+        let mut push_item = |idx_i: i32, it: &MediaItem| {
             if !it.poster_url.is_empty() {
                 let key = if !it.live_id.is_empty() {
                     it.live_id.as_str()
@@ -2909,7 +2916,7 @@ pub fn sync_all_boot(
                     it.poster_url.as_str()
                 };
                 reqs.push(PrefetchReq {
-                    index: i as i32,
+                    index: idx_i,
                     url: it.poster_url.clone(),
                     base_path: Path::new(posters_dir).join(format!("art_{:016x}", fnv1a64(key.as_bytes()))).to_string_lossy().to_string(),
                     target_w: 180,
@@ -2917,13 +2924,19 @@ pub fn sync_all_boot(
                 });
             } else if !it.poster_path.is_empty() {
                 reqs.push(PrefetchReq {
-                    index: i as i32,
+                    index: idx_i,
                     url: format!("https://image.tmdb.org/t/p/w185{}", it.poster_path),
                     base_path: Path::new(posters_dir).join(format!("{}_{}_w185", it.media_type, it.tmdb)).to_string_lossy().to_string(),
                     target_w: 180,
                     target_h: 270,
                 });
             }
+        };
+        for (i, it) in top_row.iter().take(6).enumerate() {
+            push_item(i as i32, it);
+        }
+        for (i, it) in live.iter().take(6).enumerate() {
+            push_item((100 + i) as i32, it);
         }
         if !reqs.is_empty() {
             let pdir_bg = posters_dir.to_string();
@@ -3100,6 +3113,8 @@ mod data_10wh_tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].live_id, "ev2");
         assert_eq!(events[0].title, "Lakers vs \"Celtics\"");
+        assert_eq!(events[0].poster_url, "https://img/nba.jpg");
+        assert_eq!(events[0].backdrop_url, "https://img/nba.jpg");
         assert!(events[0].is_streaming);
         assert_eq!(events[1].live_id, "ev1");
 
