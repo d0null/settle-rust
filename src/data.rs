@@ -2733,7 +2733,10 @@ fn prefetch_pool() -> &'static PrefetchPool {
                         q.pop_front()
                     };
                     if let Some(j) = job {
-                        let hit = if PREFETCH_GEN.load(Ordering::Acquire) == j.gen {
+                        // Allow the 2 most recent generations (active rail + next visible rail)
+                        // while cancelling anything older from rapid scroll bursts.
+                        let latest = PREFETCH_GEN.load(Ordering::Acquire);
+                        let hit = if j.gen + 1 >= latest {
                             let tw = if j.req.target_w > 0 { j.req.target_w as usize } else { 180 };
                             let th = if j.req.target_h > 0 { j.req.target_h as usize } else { 270 };
                             ensure_image(&j.req.url, &j.req.base_path, &j.posters_dir, tw, th, false)
@@ -2750,8 +2753,6 @@ fn prefetch_pool() -> &'static PrefetchPool {
 }
 
 pub fn prefetch_images_batch(reqs: &[PrefetchReq], posters_dir: &str) -> Vec<PrefetchHit> {
-    // Supersede any older queued scroll batch immediately so stale rows stop burning sockets/RAM/threads!
-    let my_gen = PREFETCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let mut cached_hits: Vec<PrefetchHit> = Vec::with_capacity(reqs.len());
     let mut pending: Vec<PrefetchReq> = Vec::new();
     for r in reqs {
@@ -2776,10 +2777,18 @@ pub fn prefetch_images_batch(reqs: &[PrefetchReq], posters_dir: &str) -> Vec<Pre
     let pdir = posters_dir.to_string();
     {
         let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-        // Drop all stale queued jobs from older scroll generations right now and unblock their callers!
+        // Increment generation INSIDE the queue lock so concurrent callers are strictly ordered!
+        let my_gen = PREFETCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        // Retain the previous generation (for dual visible-row hydration), evicting anything older
+        let mut kept = VecDeque::with_capacity(q.len() + pending.len());
         while let Some(old) = q.pop_front() {
-            old.batch.finish_one(None);
+            if old.gen + 1 >= my_gen {
+                kept.push_back(old);
+            } else {
+                old.batch.finish_one(None);
+            }
         }
+        *q = kept;
         for req in pending {
             q.push_back(PrefetchJob {
                 gen: my_gen,
@@ -2814,7 +2823,6 @@ fn should_run_daily_opt(posters_dir: &str) -> bool {
             }
         }
     }
-    let _ = std::fs::write(&stamp, now_ms().to_string());
     true
 }
 

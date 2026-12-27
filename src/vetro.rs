@@ -1,6 +1,7 @@
 use crate::app_filter::{is_safe_id, is_store_id, sanitize_input_label};
 use crate::http::{
     get_text, post_text, vetro_cmd_agent, vetro_probe_agent, vetro_uninstall_agent, vetro_yt_agent,
+    TimeoutProfile,
 };
 use crate::sys::{free_mem_mb, parse_mem_available_mb};
 use crate::time_ve::now_ms;
@@ -157,7 +158,7 @@ fn clear_active_base() {
     }
 }
 
-fn exec_cmd_on_base(b: &str, cmd: &str, ag: &ureq::Agent) -> (VetroActionResult, bool) {
+fn exec_cmd_on_base(b: &str, cmd: &str, ag: TimeoutProfile) -> (VetroActionResult, bool) {
     let body = serde_json::json!({ "cmd": cmd }).to_string();
     let Some((code, text)) = post_text(ag, &format!("{}/exec", b), "text/plain", &body) else {
         clear_active_base();

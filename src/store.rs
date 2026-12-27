@@ -538,8 +538,11 @@ mod tests {
         d
     }
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_fuzzy_search_top8_capacity_and_empty_catalog() {
+        let _tl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let d = temp_dir("search");
         let ds = d.to_string_lossy().to_string();
         // Empty catalog loads once and returns empty
@@ -565,6 +568,7 @@ mod tests {
 
     #[test]
     fn test_watchlist_toggle_delta_add_remove() {
+        let _tl = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let d = temp_dir("wl");
         let ds = d.to_string_lossy().to_string();
         update_index_all(&ds, Some(&[]), Some(&[]), Some(&[]), Some(&[]), Some(&[]));
