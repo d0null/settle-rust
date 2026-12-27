@@ -184,6 +184,7 @@ namespace SettleRust
         private long _lastPcCheckMs;
         private long _lastVelvetSyncMs;
         private long _bootStartMs;
+        private int _pcOfflineStreak;
 
         // Change-detection & animation caches
         private string _lastClk = "";
@@ -517,9 +518,12 @@ namespace SettleRust
             if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - _bootStartMs < 10_000) return;
             _ = Task.Run(async () =>
             {
-                await RefreshLiveTickersAsync();
-                await RefreshVelvetRailsAsync(force: true);
-                var (wp, wm) = await _svc.RefreshWallpaperAsync(false);
+                // Run wallpaper refresh in parallel so a sleeping/offline LAN PC never delays it by 11s!
+                var wallTask = _svc.RefreshWallpaperAsync(false);
+                bool velvetOnline = await RefreshLiveTickersAsync(forceLanProbe: true, autoRefreshVelvet: false);
+                if (velvetOnline)
+                    await RefreshVelvetRailsAsync(force: true);
+                var (wp, wm) = await wallTask;
                 if (wp != null) OnUi(() => ApplyWallpaper(wp, wm, crossfade: true));
             });
         }
@@ -692,30 +696,30 @@ namespace SettleRust
             await Task.Delay(40);
             if (!_railsDataLoaded) await LoadCachedRailsAsync();
 
-            // 1. Set Settle Rust as default Home launcher in Vetro (once) & refresh installed apps in parallel
+            // 1. Set Settle Rust as default Home launcher in Vetro (once) in detached background task
+            //    so a slow/hung Vetro daemon NEVER blocks RebuildDock or boot data hydration!
             var flagPath = Path.Combine(Store.DataDir, "home_remapped_v2.flag");
-            Task<(bool Ok, string Message)> homeTask = !File.Exists(flagPath)
-                ? _vetro.SetDefaultHomeAsync(VetroClient.NativeAppId)
-                : null;
+            if (!File.Exists(flagPath))
+            {
+                _ = Task.Run(async () =>
+                {
+                    var (ok, msg) = await _vetro.SetDefaultHomeAsync(VetroClient.NativeAppId);
+                    if (ok)
+                    {
+                        try { File.WriteAllText(flagPath, DateTime.UtcNow.ToString("O")); } catch { }
+                        OnUi(() => ShowToast(msg));
+                    }
+                    else
+                    {
+                        OnUi(() => ShowToast("Home: " + msg));
+                    }
+                });
+            }
             var appsTask = _cat.RefreshInstalledAsync();
 
-            // 2. Kick off ONE unified 7-thread native Rust boot sync fan-out (Weather, ETH, BCV, LAN, Gallery, Velvet Home, Live, TMDB + 6-poster batch prefetch!)
+            // 2. Kick off ONE unified native Rust boot sync fan-out (Weather, ETH, BCV, LAN->Velvet, Gallery, TMDB)
             _lastVelvetSyncMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var syncTask = _svc.SyncAllBootAsync();
-
-            if (homeTask != null)
-            {
-                var (ok, msg) = await homeTask;
-                if (ok)
-                {
-                    try { File.WriteAllText(flagPath, DateTime.UtcNow.ToString("O")); } catch { }
-                    OnUi(() => ShowToast(msg));
-                }
-                else
-                {
-                    OnUi(() => ShowToast("Home: " + msg));
-                }
-            }
 
             await appsTask;
             OnUi(() => RebuildDock(force: false));
@@ -724,6 +728,7 @@ namespace SettleRust
             if (res == null) return;
             _lastVelvetSyncMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _lastPcCheckMs = _lastVelvetSyncMs;
+            _pcOfflineStreak = (res.PcOnline || res.VelvetOnline) ? 0 : 1;
 
             OnUi(() =>
             {
@@ -768,14 +773,15 @@ namespace SettleRust
             });
         }
 
-        private async Task RefreshLiveTickersAsync()
+        private async Task<bool> RefreshLiveTickersAsync(bool forceLanProbe = false, bool autoRefreshVelvet = true)
         {
             var wxTask = _svc.RefreshWeatherAsync(false);
             var ethTask = _svc.RefreshEthAsync(false);
             var bcvTask = _svc.RefreshBcvAsync(false);
 
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            bool checkPc = nowMs - _lastPcCheckMs > 15000;
+            long pcIntervalMs = _pcOfflineStreak >= 2 ? 120_000 : (_pcOfflineStreak == 1 ? 75_000 : 15_000);
+            bool checkPc = forceLanProbe || (nowMs - _lastPcCheckMs > pcIntervalMs);
             Task<(bool PcOnline, bool VelvetOnline)> pcTask = checkPc ? _svc.CheckPcAndVelvetAsync() : null;
             if (checkPc) _lastPcCheckMs = nowMs;
 
@@ -791,9 +797,12 @@ namespace SettleRust
             if (pcTask != null)
             {
                 var (pcOn, velvetOn) = await pcTask;
+                _pcOfflineStreak = (pcOn || velvetOn) ? 0 : Math.Min(_pcOfflineStreak + 1, 3);
                 OnUi(() => ApplyPc(pcOn, velvetOn));
-                if (velvetOn) _ = RefreshVelvetRailsAsync(force: false);
+                if (velvetOn && autoRefreshVelvet) _ = RefreshVelvetRailsAsync(force: false);
+                return velvetOn;
             }
+            return false;
         }
 
         /* ======================== UI CONSTRUCTION ======================== */
