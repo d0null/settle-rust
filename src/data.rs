@@ -8,10 +8,10 @@ use crate::store::update_index_all;
 use crate::sys::{fnv1a64, prune_cache_dir};
 use crate::time_ve::{iso_day_es_str, now_ms, today_key_ve, ve_time_12h_str};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -235,6 +235,348 @@ static LIVE_CACHE: OnceLock<Mutex<Vec<MediaItem>>> = OnceLock::new();
 static PROV_STORE: OnceLock<Mutex<ProviderStore>> = OnceLock::new();
 static GALLERY_MEM: OnceLock<Mutex<Option<(String, WallGallery)>>> = OnceLock::new();
 static IMAGE_DOWNLOADS: AtomicU32 = AtomicU32::new(0);
+static PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+const MAX_VELVET_META: usize = 512;
+
+/* ======================== ZERO-DOM TYPED API WIRE STRUCTS ======================== */
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OmCurrent {
+    weather_code: Option<i64>,
+    temperature_2m: Option<f64>,
+    is_day: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OmDaily<'a> {
+    #[serde(borrow)]
+    time: Option<Vec<Option<Cow<'a, str>>>>,
+    temperature_2m_max: Option<Vec<Option<f64>>>,
+    temperature_2m_min: Option<Vec<Option<f64>>>,
+    precipitation_probability_max: Option<Vec<Option<f64>>>,
+    weather_code: Option<Vec<Option<i64>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OmResp<'a> {
+    current: Option<OmCurrent>,
+    #[serde(borrow)]
+    daily: Option<OmDaily<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BinanceTicker<'a> {
+    #[serde(rename = "lastPrice", borrow)]
+    last_price: Option<Cow<'a, str>>,
+    #[serde(rename = "priceChangePercent", borrow)]
+    price_change_percent: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CgEth {
+    usd: Option<f64>,
+    usd_24h_change: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CgResp {
+    ethereum: Option<CgEth>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BcvResp {
+    promedio: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbProvEntry<'a> {
+    #[serde(borrow)]
+    provider_name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbRegionProvs<'a> {
+    #[serde(borrow)]
+    flatrate: Option<Vec<TmdbProvEntry<'a>>>,
+    #[serde(borrow)]
+    free: Option<Vec<TmdbProvEntry<'a>>>,
+    #[serde(borrow)]
+    ads: Option<Vec<TmdbProvEntry<'a>>>,
+    #[serde(borrow)]
+    rent: Option<Vec<TmdbProvEntry<'a>>>,
+    #[serde(borrow)]
+    buy: Option<Vec<TmdbProvEntry<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbProvsResp<'a> {
+    #[serde(borrow)]
+    results: Option<HashMap<Cow<'a, str>, TmdbRegionProvs<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VelvetIds {
+    tmdb: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VelvetPalette {
+    focus_rgb: Option<Vec<Option<i64>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VelvetProgress<'a> {
+    #[serde(borrow)]
+    last_played: Option<Cow<'a, str>>,
+    percent: Option<f64>,
+    watched: Option<bool>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    position_secs: Option<f64>,
+    duration_secs: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VelvetUpNext {
+    season: Option<i64>,
+    episode: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VelvetItem<'a> {
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    kind: Option<Cow<'a, str>>,
+    ids: Option<VelvetIds>,
+    year: Option<i64>,
+    rating: Option<f64>,
+    #[serde(borrow)]
+    overview: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    poster_path: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    backdrop_path: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    landscape_path: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    genres: Option<Vec<Option<Cow<'a, str>>>>,
+    #[serde(borrow)]
+    certification: Option<Cow<'a, str>>,
+    runtime_mins: Option<i64>,
+    palette: Option<VelvetPalette>,
+    #[serde(borrow)]
+    progress: Option<VelvetProgress<'a>>,
+    up_next: Option<VelvetUpNext>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VelvetRail<'a> {
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    items: Option<Vec<VelvetItem<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct VelvetHomeDoc<'a> {
+    #[serde(borrow)]
+    rails: Option<Vec<VelvetRail<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LiveSportsItem<'a> {
+    #[serde(borrow)]
+    category: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    league: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    poster: Option<Cow<'a, str>>,
+    start_ts: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LiveSportsDoc<'a> {
+    #[serde(borrow)]
+    items: Option<Vec<LiveSportsItem<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbListItem<'a> {
+    id: Option<i64>,
+    #[serde(borrow)]
+    media_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    first_air_date: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    release_date: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    poster_path: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    backdrop_path: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    overview: Option<Cow<'a, str>>,
+    vote_average: Option<f64>,
+    genre_ids: Option<Vec<Option<i64>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbListDoc<'a> {
+    #[serde(borrow)]
+    results: Option<Vec<TmdbListItem<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UnsplashUrls<'a> {
+    #[serde(borrow)]
+    raw: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UnsplashLoc<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UnsplashUser<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UnsplashPhoto<'a> {
+    #[serde(borrow)]
+    urls: Option<UnsplashUrls<'a>>,
+    #[serde(borrow)]
+    location: Option<UnsplashLoc<'a>>,
+    #[serde(borrow)]
+    alt_description: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    user: Option<UnsplashUser<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbNamed<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbLastEp {
+    runtime: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbCredits<'a> {
+    #[serde(borrow)]
+    cast: Option<Vec<TmdbNamed<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbContentRatingEntry<'a> {
+    #[serde(borrow)]
+    iso_3166_1: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    rating: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbContentRatings<'a> {
+    #[serde(borrow)]
+    results: Option<Vec<TmdbContentRatingEntry<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbReleaseDateEntry<'a> {
+    #[serde(borrow)]
+    certification: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbReleaseCountry<'a> {
+    #[serde(borrow)]
+    iso_3166_1: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    release_dates: Option<Vec<TmdbReleaseDateEntry<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbReleaseDates<'a> {
+    #[serde(borrow)]
+    results: Option<Vec<TmdbReleaseCountry<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TmdbDetailsDoc<'a> {
+    #[serde(borrow)]
+    tagline: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    genres: Option<Vec<TmdbNamed<'a>>>,
+    runtime: Option<i64>,
+    episode_run_time: Option<Vec<Option<i64>>>,
+    last_episode_to_air: Option<TmdbLastEp>,
+    #[serde(borrow)]
+    credits: Option<TmdbCredits<'a>>,
+    #[serde(borrow)]
+    content_ratings: Option<TmdbContentRatings<'a>>,
+    #[serde(borrow)]
+    release_dates: Option<TmdbReleaseDates<'a>>,
+}
+
+#[derive(Serialize)]
+struct DeeplinkBody<'a> {
+    media_id: &'a str,
+    title: &'a str,
+    #[serde(rename = "type")]
+    media_type: &'a str,
+    tmdb: i32,
+}
 
 fn details_cache() -> &'static Mutex<HashMap<String, ItemDetails>> {
     DETAILS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -357,40 +699,41 @@ pub fn fetch_weather(
     if !(200..300).contains(&code) {
         return cached;
     }
-    let doc: Value = match serde_json::from_str(&text) {
+    let doc: OmResp<'_> = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(_) => return cached,
     };
-    let cur = match doc.get("current") {
+    let cur = match doc.current {
         Some(v) => v,
         None => return cached,
     };
-    let wcode = cur.get("weather_code").and_then(Value::as_i64).unwrap_or(0) as i32;
-    let temp = cur.get("temperature_2m").and_then(Value::as_f64).unwrap_or(0.0).round() as i32;
-    let is_day = cur.get("is_day").and_then(Value::as_i64).unwrap_or(1) != 0;
+    let wcode = cur.weather_code.unwrap_or(0) as i32;
+    let temp = cur.temperature_2m.unwrap_or(0.0).round() as i32;
+    let is_day = cur.is_day.unwrap_or(1) != 0;
 
     let mut days = Vec::with_capacity(3);
-    if let Some(dl) = doc.get("daily") {
-        let times = dl.get("time").and_then(Value::as_array);
-        let highs = dl.get("temperature_2m_max").and_then(Value::as_array);
-        let lows = dl.get("temperature_2m_min").and_then(Value::as_array);
-        let rains = dl.get("precipitation_probability_max").and_then(Value::as_array);
-        let codes = dl.get("weather_code").and_then(Value::as_array);
-        if let (Some(t), Some(hi), Some(lo), Some(ra), Some(co)) = (times, highs, lows, rains, codes) {
+    if let Some(dl) = doc.daily {
+        if let (Some(t), Some(hi), Some(lo), Some(ra), Some(co)) = (
+            dl.time,
+            dl.temperature_2m_max,
+            dl.temperature_2m_min,
+            dl.precipitation_probability_max,
+            dl.weather_code,
+        ) {
             for i in 1..=3 {
                 if i >= t.len() || i >= hi.len() || i >= lo.len() || i >= ra.len() || i >= co.len() {
                     break;
                 }
-                let iso = t[i].as_str().unwrap_or("");
+                let iso = t[i].as_deref().unwrap_or("");
                 let day = iso_day_es_str(iso)
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| iso.get(5..10).unwrap_or(iso).to_string());
                 days.push(ForecastDay {
                     day,
-                    hi: hi[i].as_f64().unwrap_or(0.0).round() as i32,
-                    lo: lo[i].as_f64().unwrap_or(0.0).round() as i32,
-                    rain: ra[i].as_f64().unwrap_or(0.0).round() as i32,
-                    icon: wx_icon(co[i].as_i64().unwrap_or(0) as i32).to_string(),
+                    hi: hi[i].unwrap_or(0.0).round() as i32,
+                    lo: lo[i].unwrap_or(0.0).round() as i32,
+                    rain: ra[i].unwrap_or(0.0).round() as i32,
+                    icon: wx_icon(co[i].unwrap_or(0) as i32).to_string(),
                 });
             }
         }
@@ -420,9 +763,9 @@ pub fn fetch_eth(data_dir: &str, force: bool) -> Option<EthData> {
         }
     }
     if let Some((200..=299, text)) = get_text(fast_agent(), "https://api.binance.com/api/v3/ticker/24hr?symbol=ETHUSDT") {
-        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
-            let px = doc.get("lastPrice").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let chg = doc.get("priceChangePercent").and_then(Value::as_str).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        if let Ok(doc) = serde_json::from_str::<BinanceTicker<'_>>(&text) {
+            let px = doc.last_price.as_deref().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let chg = doc.price_change_percent.as_deref().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
             if px > 0.0 {
                 let e = EthData { at: now, price: px, change: chg };
                 write_json_file(&path, &e);
@@ -434,10 +777,10 @@ pub fn fetch_eth(data_dir: &str, force: bool) -> Option<EthData> {
         agent(),
         "https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd&include_24hr_change=true",
     ) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
-            if let Some(eth) = doc.get("ethereum") {
-                let px = eth.get("usd").and_then(Value::as_f64).unwrap_or(0.0);
-                let chg = eth.get("usd_24h_change").and_then(Value::as_f64).unwrap_or(0.0);
+        if let Ok(doc) = serde_json::from_str::<CgResp>(&text) {
+            if let Some(eth) = doc.ethereum {
+                let px = eth.usd.unwrap_or(0.0);
+                let chg = eth.usd_24h_change.unwrap_or(0.0);
                 if px > 0.0 {
                     let e = EthData { at: now, price: px, change: chg };
                     write_json_file(&path, &e);
@@ -461,8 +804,8 @@ pub fn fetch_bcv(data_dir: &str, force: bool) -> Option<BcvData> {
         }
     }
     if let Some((200..=299, text)) = get_text(agent(), "https://ve.dolarapi.com/v1/dolares/oficial") {
-        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
-            let rate = doc.get("promedio").and_then(Value::as_f64).unwrap_or(0.0);
+        if let Ok(doc) = serde_json::from_str::<BcvResp>(&text) {
+            let rate = doc.promedio.unwrap_or(0.0);
             if rate > 0.0 {
                 let b = BcvData { at: now, rate };
                 write_json_file(&path, &b);
@@ -521,10 +864,10 @@ pub fn short_provider_name(raw: &str) -> String {
     }
 }
 
-fn read_provider_names(reg_obj: &Value, prop: &str, target: &mut Vec<String>) {
-    if let Some(arr) = reg_obj.get(prop).and_then(Value::as_array) {
+fn collect_provider_names(list: Option<&[TmdbProvEntry<'_>]>, target: &mut Vec<String>) {
+    if let Some(arr) = list {
         for p in arr {
-            if let Some(pn) = p.get("provider_name").and_then(Value::as_str) {
+            if let Some(pn) = p.provider_name.as_deref() {
                 let name = short_provider_name(pn);
                 if !name.is_empty() && !target.contains(&name) {
                     target.push(name);
@@ -612,7 +955,7 @@ pub fn fetch_watch_providers(
     if !(200..300).contains(&code) {
         return None;
     }
-    let doc: Value = serde_json::from_str(&text).ok()?;
+    let doc: TmdbProvsResp<'_> = serde_json::from_str(&text).ok()?;
     let reg = if region.trim().is_empty() {
         "US".to_string()
     } else {
@@ -620,12 +963,12 @@ pub fn fetch_watch_providers(
     };
     let mut flat = Vec::new();
     let mut rent = Vec::new();
-    if let Some(reg_obj) = doc.get("results").and_then(|r| r.get(&reg)) {
-        read_provider_names(reg_obj, "flatrate", &mut flat);
-        read_provider_names(reg_obj, "free", &mut flat);
-        read_provider_names(reg_obj, "ads", &mut flat);
-        read_provider_names(reg_obj, "rent", &mut rent);
-        read_provider_names(reg_obj, "buy", &mut rent);
+    if let Some(reg_obj) = doc.results.as_ref().and_then(|r| r.get(reg.as_str())) {
+        collect_provider_names(reg_obj.flatrate.as_deref(), &mut flat);
+        collect_provider_names(reg_obj.free.as_deref(), &mut flat);
+        collect_provider_names(reg_obj.ads.as_deref(), &mut flat);
+        collect_provider_names(reg_obj.rent.as_deref(), &mut rent);
+        collect_provider_names(reg_obj.buy.as_deref(), &mut rent);
     }
 
     let (badge, is_streaming, is_rent) = if !flat.is_empty() {
@@ -663,32 +1006,39 @@ pub fn fetch_watch_providers(
 
 /* ======================== VELVET HOME + WARM ENRICHMENT + LIVE ======================== */
 
-fn read_genres_str(el: &Value) -> String {
-    let Some(arr) = el.get("genres").and_then(Value::as_array) else {
+fn join_velvet_genres(genres: Option<&[Option<Cow<'_, str>>]>) -> String {
+    let Some(arr) = genres else {
         return String::new();
     };
-    arr.iter()
-        .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" · ")
+    let mut out = String::new();
+    let mut count = 0usize;
+    for g in arr {
+        if let Some(s) = g.as_deref() {
+            if !s.is_empty() {
+                if count > 0 {
+                    out.push_str(" · ");
+                }
+                out.push_str(s);
+                count += 1;
+                if count >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
-fn read_velvet_palette(el: &Value) -> (u8, u8, u8, bool) {
-    let Some(rgb) = el
-        .get("palette")
-        .and_then(|p| p.get("focus_rgb"))
-        .and_then(Value::as_array)
-    else {
+fn read_velvet_palette_typed(pal: Option<&VelvetPalette>) -> (u8, u8, u8, bool) {
+    let Some(rgb) = pal.and_then(|p| p.focus_rgb.as_deref()) else {
         return (0, 0, 0, false);
     };
     if rgb.len() < 3 {
         return (0, 0, 0, false);
     }
-    let r = rgb[0].as_i64().unwrap_or(0).clamp(0, 255) as u8;
-    let g = rgb[1].as_i64().unwrap_or(0).clamp(0, 255) as u8;
-    let b = rgb[2].as_i64().unwrap_or(0).clamp(0, 255) as u8;
+    let r = rgb[0].unwrap_or(0).clamp(0, 255) as u8;
+    let g = rgb[1].unwrap_or(0).clamp(0, 255) as u8;
+    let b = rgb[2].unwrap_or(0).clamp(0, 255) as u8;
     let ok = (r as u16 + g as u16 + b as u16) > 30;
     (r, g, b, ok)
 }
@@ -708,52 +1058,65 @@ fn split_velvet_art(velvet_base: &str, raw: &str) -> (String, String) {
     }
 }
 
-pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult {
-    if velvet_base.trim().is_empty() {
-        return VelvetHomeResult::default();
+fn insert_velvet_meta_bounded(
+    cw_warm: Vec<(String, VelvetEnrich)>,
+    other_warm: Vec<(String, VelvetEnrich)>,
+) {
+    if cw_warm.is_empty() && other_warm.is_empty() {
+        return;
     }
-    let url = format!("{}/api/v1/home", velvet_base.trim_end_matches('/'));
-    let Some((200..=299, text)) = get_text(agent(), &url) else {
-        return VelvetHomeResult::default();
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return VelvetHomeResult::default();
-    };
-    let Some(rails) = doc.get("rails").and_then(Value::as_array) else {
-        return VelvetHomeResult::default();
-    };
+    if let Ok(mut vm) = velvet_meta().lock() {
+        let incoming = cw_warm.len() + other_warm.len();
+        if vm.len() + incoming > MAX_VELVET_META {
+            vm.clear();
+        }
+        for (k, v) in cw_warm.into_iter().chain(other_warm.into_iter()) {
+            if vm.len() >= MAX_VELVET_META && !vm.contains_key(&k) {
+                break;
+            }
+            vm.insert(k, v);
+        }
+    }
+}
+
+fn parse_velvet_home_json(
+    text: &str,
+    velvet_base: &str,
+) -> Option<(Vec<MediaItem>, Vec<(String, VelvetEnrich)>, Vec<(String, VelvetEnrich)>)> {
+    let doc: VelvetHomeDoc<'_> = serde_json::from_str(text).ok()?;
+    let rails = doc.rails?;
 
     let mut collected: Vec<(String, MediaItem)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut warm_batch: Vec<(String, VelvetEnrich)> = Vec::new();
+    let mut cw_warm: Vec<(String, VelvetEnrich)> = Vec::new();
+    let mut other_warm: Vec<(String, VelvetEnrich)> = Vec::new();
 
     for rail in rails {
-        let rid = rail.get("id").and_then(Value::as_str).unwrap_or("");
+        let rid = rail.id.as_deref().unwrap_or("");
         let is_continue = rid.len() >= 8 && rid[..8].eq_ignore_ascii_case("continue");
-        let Some(items) = rail.get("items").and_then(Value::as_array) else {
+        let Some(items) = rail.items else {
             continue;
         };
 
         if !is_continue {
             for wel in items {
-                let wvid = wel.get("id").and_then(Value::as_str).unwrap_or("");
-                let wkind = wel.get("kind").and_then(Value::as_str).unwrap_or("");
+                if other_warm.len() >= MAX_VELVET_META {
+                    break;
+                }
+                let wvid = wel.id.as_deref().unwrap_or("");
+                let wkind = wel.kind.as_deref().unwrap_or("");
                 let is_tv = matches!(wkind, "series" | "tv" | "anime") || wvid.starts_with("series:");
-                let wtmdb = wel
-                    .get("ids")
-                    .and_then(|i| i.get("tmdb"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0) as i32;
+                let wtmdb = wel.ids.as_ref().and_then(|i| i.tmdb).unwrap_or(0) as i32;
                 if wtmdb <= 0 {
                     continue;
                 }
-                let (r, g, b, has_accent) = read_velvet_palette(wel);
-                warm_batch.push((
+                let (r, g, b, has_accent) = read_velvet_palette_typed(wel.palette.as_ref());
+                other_warm.push((
                     format!("{}:{}", if is_tv { "tv" } else { "movie" }, wtmdb),
                     VelvetEnrich {
-                        cert: wel.get("certification").and_then(Value::as_str).unwrap_or("").to_string(),
-                        runtime: wel.get("runtime_mins").and_then(Value::as_i64).unwrap_or(0) as i32,
-                        genres: read_genres_str(wel),
+                        cert: wel.certification.as_deref().unwrap_or("").to_string(),
+                        runtime: wel.runtime_mins.unwrap_or(0) as i32,
+                        genres: join_velvet_genres(wel.genres.as_deref()),
                         r,
                         g,
                         b,
@@ -765,20 +1128,16 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
         }
 
         for el in items {
-            let vid = el.get("id").and_then(Value::as_str).unwrap_or("");
-            let title = el.get("title").and_then(Value::as_str).unwrap_or("");
+            let vid = el.id.as_deref().unwrap_or("");
+            let title = el.title.as_deref().unwrap_or("");
             if vid.is_empty() || title.is_empty() || !seen.insert(vid.to_string()) {
                 continue;
             }
-            let kind_raw = el.get("kind").and_then(Value::as_str).unwrap_or("");
+            let kind_raw = el.kind.as_deref().unwrap_or("");
             let is_series = matches!(kind_raw, "series" | "tv" | "anime")
                 || vid.starts_with("series:")
                 || vid.starts_with("tv:");
-            let mut tmdb = el
-                .get("ids")
-                .and_then(|i| i.get("tmdb"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as i32;
+            let mut tmdb = el.ids.as_ref().and_then(|i| i.tmdb).unwrap_or(0) as i32;
             if tmdb <= 0 {
                 if let Some(colon) = vid.find(':') {
                     tmdb = vid[colon + 1..].parse::<i32>().unwrap_or(0);
@@ -787,23 +1146,15 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
                     tmdb = (fnv1a64(vid.as_bytes()) & 0x7FFF_FFFF) as i32;
                 }
             }
-            let year = el
-                .get("year")
-                .and_then(Value::as_i64)
-                .map(|y| y.to_string())
-                .unwrap_or_default();
-            let rating = el
-                .get("rating")
-                .and_then(Value::as_f64)
-                .map(|r| (r * 10.0).round() / 10.0)
-                .unwrap_or(0.0);
-            let overview = el.get("overview").and_then(Value::as_str).unwrap_or("").to_string();
-            let raw_poster = el.get("poster_path").and_then(Value::as_str).unwrap_or("");
+            let year = el.year.map(|y| y.to_string()).unwrap_or_default();
+            let rating = el.rating.map(|r| (r * 10.0).round() / 10.0).unwrap_or(0.0);
+            let overview = el.overview.as_deref().unwrap_or("").to_string();
+            let raw_poster = el.poster_path.as_deref().unwrap_or("");
             let raw_backdrop = el
-                .get("backdrop_path")
-                .and_then(Value::as_str)
+                .backdrop_path
+                .as_deref()
                 .filter(|s| !s.is_empty())
-                .or_else(|| el.get("landscape_path").and_then(Value::as_str))
+                .or(el.landscape_path.as_deref())
                 .unwrap_or("");
 
             let (poster_url, poster_path) = split_velvet_art(velvet_base, raw_poster);
@@ -814,21 +1165,21 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
             let mut badge = "Velvet".to_string();
             let mut extra_meta = year.clone();
 
-            if let Some(prog) = el.get("progress") {
-                if let Some(lp) = prog.get("last_played").and_then(Value::as_str) {
+            if let Some(ref prog) = el.progress {
+                if let Some(lp) = prog.last_played.as_deref() {
                     last_played = lp.to_string();
                 }
-                if let Some(pc) = prog.get("percent").and_then(Value::as_f64) {
+                if let Some(pc) = prog.percent {
                     pct = (pc.round() as i32).clamp(0, 100);
                 }
-                let watched = prog.get("watched").and_then(Value::as_bool).unwrap_or(false);
-                let season = prog.get("season").and_then(Value::as_i64).unwrap_or(0) as i32;
-                let ep = prog.get("episode").and_then(Value::as_i64).unwrap_or(0) as i32;
-                let pos = prog.get("position_secs").and_then(Value::as_f64).unwrap_or(0.0);
-                let dur = prog.get("duration_secs").and_then(Value::as_f64).unwrap_or(0.0);
+                let watched = prog.watched.unwrap_or(false);
+                let season = prog.season.unwrap_or(0) as i32;
+                let ep = prog.episode.unwrap_or(0) as i32;
+                let pos = prog.position_secs.unwrap_or(0.0);
+                let dur = prog.duration_secs.unwrap_or(0.0);
 
-                let next_s = el.get("up_next").and_then(|u| u.get("season")).and_then(Value::as_i64).unwrap_or(0) as i32;
-                let next_e = el.get("up_next").and_then(|u| u.get("episode")).and_then(Value::as_i64).unwrap_or(0) as i32;
+                let next_s = el.up_next.as_ref().and_then(|u| u.season).unwrap_or(0) as i32;
+                let next_e = el.up_next.as_ref().and_then(|u| u.episode).unwrap_or(0) as i32;
 
                 if watched && next_s > 0 && next_e > 0 {
                     badge = format!("Next S{}·E{}", next_s, next_e);
@@ -870,13 +1221,13 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
                 }
             }
 
-            let cert = el.get("certification").and_then(Value::as_str).unwrap_or("").to_string();
-            let runtime = el.get("runtime_mins").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let genres = read_genres_str(el);
-            let (acc_r, acc_g, acc_b, has_accent) = read_velvet_palette(el);
+            let cert = el.certification.as_deref().unwrap_or("").to_string();
+            let runtime = el.runtime_mins.unwrap_or(0) as i32;
+            let genres = join_velvet_genres(el.genres.as_deref());
+            let (acc_r, acc_g, acc_b, has_accent) = read_velvet_palette_typed(el.palette.as_ref());
 
             let media_type = if is_series { "tv" } else { "movie" }.to_string();
-            warm_batch.push((
+            cw_warm.push((
                 format!("{}:{}", media_type, tmdb),
                 VelvetEnrich {
                     cert: cert.clone(),
@@ -920,14 +1271,25 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
         }
     }
 
-    if let Ok(mut vm) = velvet_meta().lock() {
-        for (k, v) in warm_batch {
-            vm.insert(k, v);
-        }
-    }
-
     collected.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut out_items: Vec<MediaItem> = collected.into_iter().take(12).map(|x| x.1).collect();
+    let out_items: Vec<MediaItem> = collected.into_iter().take(12).map(|x| x.1).collect();
+    Some((out_items, cw_warm, other_warm))
+}
+
+pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult {
+    if velvet_base.trim().is_empty() {
+        return VelvetHomeResult::default();
+    }
+    let url = format!("{}/api/v1/home", velvet_base.trim_end_matches('/'));
+    let Some((200..=299, text)) = get_text(agent(), &url) else {
+        return VelvetHomeResult::default();
+    };
+    let Some((mut out_items, cw_warm, other_warm)) = parse_velvet_home_json(&text, velvet_base) else {
+        return VelvetHomeResult::default();
+    };
+
+    insert_velvet_meta_bounded(cw_warm, other_warm);
+
     let posters_dir = Path::new(data_dir).join("posters");
     populate_derived_fields(&posters_dir.to_string_lossy(), &mut out_items);
     let cache = MediaCache {
@@ -942,36 +1304,24 @@ pub fn fetch_velvet_home(data_dir: &str, velvet_base: &str) -> VelvetHomeResult 
     }
 }
 
-pub fn fetch_live_sports(data_dir: &str, velvet_base: &str) -> Vec<MediaItem> {
-    if velvet_base.trim().is_empty() {
-        return Vec::new();
-    }
-    let url = format!("{}/live-sports/catalog", velvet_base.trim_end_matches('/'));
-    let Some((200..=299, text)) = get_text(agent(), &url) else {
-        return Vec::new();
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    let Some(items) = doc.get("items").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+fn parse_live_sports_json(text: &str, now: i64) -> Option<Vec<MediaItem>> {
+    let doc: LiveSportsDoc<'_> = serde_json::from_str(text).ok()?;
+    let items = doc.items?;
 
-    let now = now_ms();
     let mut events: Vec<(i64, MediaItem)> = Vec::new();
     for el in items {
-        let cat = el.get("category").and_then(Value::as_str).unwrap_or("");
+        let cat = el.category.as_deref().unwrap_or("");
         if !cat.eq_ignore_ascii_case("events") {
             continue;
         }
-        let id = el.get("id").and_then(Value::as_str).unwrap_or("");
-        let name = el.get("name").and_then(Value::as_str).unwrap_or("");
+        let id = el.id.as_deref().unwrap_or("");
+        let name = el.name.as_deref().unwrap_or("");
         if id.is_empty() || name.is_empty() {
             continue;
         }
-        let league = el.get("league").and_then(Value::as_str).unwrap_or("");
-        let poster = el.get("poster").and_then(Value::as_str).unwrap_or("");
-        let start_ts = el.get("start_ts").and_then(Value::as_i64).unwrap_or(0);
+        let league = el.league.as_deref().unwrap_or("");
+        let poster = el.poster.as_deref().unwrap_or("");
+        let start_ts = el.start_ts.unwrap_or(0);
         let is_live = start_ts > 0 && start_ts <= now + 5 * 60_000;
 
         let (badge, meta) = if start_ts > 0 {
@@ -1026,7 +1376,21 @@ pub fn fetch_live_sports(data_dir: &str, velvet_base: &str) -> Vec<MediaItem> {
         (false, false) => std::cmp::Ordering::Equal,
     });
 
-    let mut out: Vec<MediaItem> = events.into_iter().take(16).map(|x| x.1).collect();
+    Some(events.into_iter().take(16).map(|x| x.1).collect())
+}
+
+pub fn fetch_live_sports(data_dir: &str, velvet_base: &str) -> Vec<MediaItem> {
+    if velvet_base.trim().is_empty() {
+        return Vec::new();
+    }
+    let url = format!("{}/live-sports/catalog", velvet_base.trim_end_matches('/'));
+    let Some((200..=299, text)) = get_text(agent(), &url) else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    let Some(mut out) = parse_live_sports_json(&text, now) else {
+        return Vec::new();
+    };
     let posters_dir = Path::new(data_dir).join("posters");
     populate_derived_fields(&posters_dir.to_string_lossy(), &mut out);
     if !out.is_empty() {
@@ -1078,42 +1442,42 @@ pub fn fetch_tmdb_trending(data_dir: &str, tmdb_key: &str, kind: &str, force: bo
         apply_enrichment_and_providers(data_dir, &mut items);
         return items;
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+    let Ok(doc) = serde_json::from_str::<TmdbListDoc<'_>>(&text) else {
         return cached.map(|c| c.items).unwrap_or_default();
     };
     let mut items = Vec::new();
-    if let Some(arr) = doc.get("results").and_then(Value::as_array) {
+    if let Some(arr) = doc.results {
         for el in arr {
-            let poster = el.get("poster_path").and_then(Value::as_str).unwrap_or("");
+            let poster = el.poster_path.as_deref().unwrap_or("");
             if poster.is_empty() {
                 continue;
             }
             if kind == "tv" {
-                if let Some(gids) = el.get("genre_ids").and_then(Value::as_array) {
-                    if gids.iter().filter_map(Value::as_i64).any(|g| SKIP_TV_GENRES.contains(&g)) {
+                if let Some(ref gids) = el.genre_ids {
+                    if gids.iter().flatten().any(|g| SKIP_TV_GENRES.contains(g)) {
                         continue;
                     }
                 }
             }
             let title = if kind == "tv" {
-                el.get("name").and_then(Value::as_str).unwrap_or("")
+                el.name.as_deref().unwrap_or("")
             } else {
-                el.get("title").and_then(Value::as_str).unwrap_or("")
+                el.title.as_deref().unwrap_or("")
             };
             let date = if kind == "tv" {
-                el.get("first_air_date").and_then(Value::as_str).unwrap_or("")
+                el.first_air_date.as_deref().unwrap_or("")
             } else {
-                el.get("release_date").and_then(Value::as_str).unwrap_or("")
+                el.release_date.as_deref().unwrap_or("")
             };
             items.push(MediaItem {
-                tmdb: el.get("id").and_then(Value::as_i64).unwrap_or(0) as i32,
+                tmdb: el.id.unwrap_or(0) as i32,
                 media_type: kind.to_string(),
                 title: title.to_string(),
                 year: date.get(..4).unwrap_or("").to_string(),
-                rating: el.get("vote_average").and_then(Value::as_f64).map(|v| (v * 10.0).round() / 10.0).unwrap_or(0.0),
-                overview: el.get("overview").and_then(Value::as_str).unwrap_or("").to_string(),
+                rating: el.vote_average.map(|v| (v * 10.0).round() / 10.0).unwrap_or(0.0),
+                overview: el.overview.as_deref().unwrap_or("").to_string(),
                 poster_path: poster.to_string(),
-                backdrop_path: el.get("backdrop_path").and_then(Value::as_str).unwrap_or("").to_string(),
+                backdrop_path: el.backdrop_path.as_deref().unwrap_or("").to_string(),
                 ..MediaItem::default()
             });
             if items.len() >= 14 {
@@ -1152,37 +1516,32 @@ pub fn roll_surprise(data_dir: &str, tmdb_key: &str) -> Option<MediaItem> {
     let (200..=299, text) = get_text(agent(), &url)? else {
         return None;
     };
-    let doc: Value = serde_json::from_str(&text).ok()?;
-    let arr: Vec<&Value> = doc
-        .get("results")
-        .and_then(Value::as_array)?
+    let doc: TmdbListDoc<'_> = serde_json::from_str(&text).ok()?;
+    let results = doc.results?;
+    let arr: Vec<&TmdbListItem<'_>> = results
         .iter()
-        .filter(|e| !e.get("poster_path").and_then(Value::as_str).unwrap_or("").is_empty())
+        .filter(|e| !e.poster_path.as_deref().unwrap_or("").is_empty())
         .collect();
     if arr.is_empty() {
         return None;
     }
     let el = arr[((seed >> 12) as usize) % arr.len()];
     let date = if is_tv {
-        el.get("first_air_date").and_then(Value::as_str).unwrap_or("")
+        el.first_air_date.as_deref().unwrap_or("")
     } else {
-        el.get("release_date").and_then(Value::as_str).unwrap_or("")
+        el.release_date.as_deref().unwrap_or("")
     };
     let mut item = MediaItem {
-        tmdb: el.get("id").and_then(Value::as_i64).unwrap_or(0) as i32,
+        tmdb: el.id.unwrap_or(0) as i32,
         media_type: if is_tv { "tv" } else { "movie" }.to_string(),
-        title: (if is_tv {
-            el.get("name").and_then(Value::as_str)
-        } else {
-            el.get("title").and_then(Value::as_str)
-        })
-        .unwrap_or("")
-        .to_string(),
+        title: (if is_tv { el.name.as_deref() } else { el.title.as_deref() })
+            .unwrap_or("")
+            .to_string(),
         year: date.get(..4).unwrap_or("").to_string(),
-        rating: el.get("vote_average").and_then(Value::as_f64).map(|v| (v * 10.0).round() / 10.0).unwrap_or(0.0),
-        overview: el.get("overview").and_then(Value::as_str).unwrap_or("").to_string(),
-        poster_path: el.get("poster_path").and_then(Value::as_str).unwrap_or("").to_string(),
-        backdrop_path: el.get("backdrop_path").and_then(Value::as_str).unwrap_or("").to_string(),
+        rating: el.vote_average.map(|v| (v * 10.0).round() / 10.0).unwrap_or(0.0),
+        overview: el.overview.as_deref().unwrap_or("").to_string(),
+        poster_path: el.poster_path.as_deref().unwrap_or("").to_string(),
+        backdrop_path: el.backdrop_path.as_deref().unwrap_or("").to_string(),
         ..MediaItem::default()
     };
     apply_enrichment_and_providers(data_dir, std::slice::from_mut(&mut item));
@@ -1206,49 +1565,49 @@ fn search_velvet(velvet_base: &str, q: &str) -> Vec<MediaItem> {
     let Some((200..=299, text)) = get_text(fast_agent(), &url) else {
         return out;
     };
-    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&text) else {
+    let Ok(arr) = serde_json::from_str::<Vec<VelvetItem<'_>>>(&text) else {
         return out;
     };
     for el in arr {
-        let vid = el.get("id").and_then(Value::as_str).unwrap_or("");
-        let title = el.get("title").and_then(Value::as_str).unwrap_or("");
+        let vid = el.id.as_deref().unwrap_or("");
+        let title = el.title.as_deref().unwrap_or("");
         if vid.is_empty() || title.is_empty() {
             continue;
         }
-        let kind_raw = el.get("kind").and_then(Value::as_str).unwrap_or("");
+        let kind_raw = el.kind.as_deref().unwrap_or("");
         let is_tv = matches!(kind_raw, "series" | "tv" | "anime") || vid.starts_with("series:");
-        let tmdb = el.get("ids").and_then(|i| i.get("tmdb")).and_then(Value::as_i64).unwrap_or(0) as i32;
+        let tmdb = el.ids.as_ref().and_then(|i| i.tmdb).unwrap_or(0) as i32;
         if tmdb <= 0 {
             continue;
         }
-        let raw_poster = el.get("poster_path").and_then(Value::as_str).unwrap_or("");
+        let raw_poster = el.poster_path.as_deref().unwrap_or("");
         let raw_bg = el
-            .get("backdrop_path")
-            .and_then(Value::as_str)
+            .backdrop_path
+            .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| el.get("landscape_path").and_then(Value::as_str))
+            .or(el.landscape_path.as_deref())
             .unwrap_or("");
         let (poster_url, poster_path) = split_velvet_art(velvet_base, raw_poster);
         let (backdrop_url, backdrop_path) = split_velvet_art(velvet_base, raw_bg);
         if poster_url.is_empty() && poster_path.is_empty() {
             continue;
         }
-        let (acc_r, acc_g, acc_b, has_accent) = read_velvet_palette(&el);
+        let (acc_r, acc_g, acc_b, has_accent) = read_velvet_palette_typed(el.palette.as_ref());
         out.push(MediaItem {
             tmdb,
             media_type: if is_tv { "tv" } else { "movie" }.to_string(),
             velvet_id: vid.to_string(),
             title: title.to_string(),
-            year: el.get("year").and_then(Value::as_i64).map(|y| y.to_string()).unwrap_or_default(),
-            rating: el.get("rating").and_then(Value::as_f64).map(|r| (r * 10.0).round() / 10.0).unwrap_or(0.0),
-            overview: el.get("overview").and_then(Value::as_str).unwrap_or("").to_string(),
+            year: el.year.map(|y| y.to_string()).unwrap_or_default(),
+            rating: el.rating.map(|r| (r * 10.0).round() / 10.0).unwrap_or(0.0),
+            overview: el.overview.as_deref().unwrap_or("").to_string(),
             poster_url,
             poster_path,
             backdrop_url,
             backdrop_path,
-            genres: read_genres_str(&el),
-            certification: el.get("certification").and_then(Value::as_str).unwrap_or("").to_string(),
-            runtime_mins: el.get("runtime_mins").and_then(Value::as_i64).unwrap_or(0) as i32,
+            genres: join_velvet_genres(el.genres.as_deref()),
+            certification: el.certification.as_deref().unwrap_or("").to_string(),
+            runtime_mins: el.runtime_mins.unwrap_or(0) as i32,
             accent_r: acc_r,
             accent_g: acc_g,
             accent_b: acc_b,
@@ -1275,38 +1634,38 @@ fn search_tmdb(tmdb_key: &str, q: &str) -> Vec<MediaItem> {
     let Some((200..=299, text)) = get_text(agent(), &url) else {
         return out;
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+    let Ok(doc) = serde_json::from_str::<TmdbListDoc<'_>>(&text) else {
         return out;
     };
-    if let Some(arr) = doc.get("results").and_then(Value::as_array) {
+    if let Some(arr) = doc.results {
         for el in arr {
-            let mt = el.get("media_type").and_then(Value::as_str).unwrap_or("");
+            let mt = el.media_type.as_deref().unwrap_or("");
             if mt != "movie" && mt != "tv" {
                 continue;
             }
-            let poster = el.get("poster_path").and_then(Value::as_str).unwrap_or("");
+            let poster = el.poster_path.as_deref().unwrap_or("");
             if poster.is_empty() {
                 continue;
             }
             let title = if mt == "tv" {
-                el.get("name").and_then(Value::as_str).unwrap_or("")
+                el.name.as_deref().unwrap_or("")
             } else {
-                el.get("title").and_then(Value::as_str).unwrap_or("")
+                el.title.as_deref().unwrap_or("")
             };
             let date = if mt == "tv" {
-                el.get("first_air_date").and_then(Value::as_str).unwrap_or("")
+                el.first_air_date.as_deref().unwrap_or("")
             } else {
-                el.get("release_date").and_then(Value::as_str).unwrap_or("")
+                el.release_date.as_deref().unwrap_or("")
             };
             out.push(MediaItem {
-                tmdb: el.get("id").and_then(Value::as_i64).unwrap_or(0) as i32,
+                tmdb: el.id.unwrap_or(0) as i32,
                 media_type: mt.to_string(),
                 title: title.to_string(),
                 year: date.get(..4).unwrap_or("").to_string(),
-                rating: el.get("vote_average").and_then(Value::as_f64).map(|r| (r * 10.0).round() / 10.0).unwrap_or(0.0),
-                overview: el.get("overview").and_then(Value::as_str).unwrap_or("").to_string(),
+                rating: el.vote_average.map(|r| (r * 10.0).round() / 10.0).unwrap_or(0.0),
+                overview: el.overview.as_deref().unwrap_or("").to_string(),
                 poster_path: poster.to_string(),
-                backdrop_path: el.get("backdrop_path").and_then(Value::as_str).unwrap_or("").to_string(),
+                backdrop_path: el.backdrop_path.as_deref().unwrap_or("").to_string(),
                 ..MediaItem::default()
             });
             if out.len() >= 10 {
@@ -1515,8 +1874,20 @@ pub fn ensure_image(
         res.has_accent = true;
     }
 
-    if !posters_dir.is_empty() && (IMAGE_DOWNLOADS.fetch_add(1, Ordering::Relaxed) & 31) == 0 {
-        let _ = prune_cache_dir(posters_dir, 260, 200, 36 * 1024 * 1024);
+    // Release per-image lock BEFORE scheduling prune, and fire on download #32, #64, ...
+    // (NOT download #0 right at cold boot!) asynchronously so ensure_image never stalls on unlinks.
+    drop(_guard);
+    if !posters_dir.is_empty() && (IMAGE_DOWNLOADS.fetch_add(1, Ordering::Relaxed).wrapping_add(1) & 31) == 0 {
+        if PRUNE_RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let pdir = posters_dir.to_string();
+            let _ = std::thread::Builder::new().name("st-prune".into()).spawn(move || {
+                let _ = prune_cache_dir(&pdir, 260, 200, 36 * 1024 * 1024);
+                PRUNE_RUNNING.store(false, Ordering::Release);
+            });
+        }
     }
     Some(res)
 }
@@ -1682,10 +2053,10 @@ pub fn gallery_fetch(
     ) else {
         return gallery_current(data_dir);
     };
-    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+    let Ok(root) = serde_json::from_str::<UnsplashPhoto<'_>>(&text) else {
         return gallery_current(data_dir);
     };
-    let Some(raw_url) = root.get("urls").and_then(|u| u.get("raw")).and_then(Value::as_str) else {
+    let Some(raw_url) = root.urls.as_ref().and_then(|u| u.raw.as_deref()) else {
         return gallery_current(data_dir);
     };
     let sep = if raw_url.contains('?') { "&" } else { "?" };
@@ -1725,26 +2096,18 @@ pub fn gallery_fetch(
     };
 
     let mut loc = root
-        .get("location")
-        .and_then(|l| l.get("name"))
-        .and_then(Value::as_str)
+        .location
+        .as_ref()
+        .and_then(|l| l.name.as_deref())
         .unwrap_or("")
         .to_string();
     if loc.is_empty() {
-        loc = root
-            .get("alt_description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        loc = root.alt_description.as_deref().unwrap_or("").to_string();
     }
     if loc.chars().count() > 52 {
         loc = format!("{}…", loc.chars().take(51).collect::<String>());
     }
-    let user = root
-        .get("user")
-        .and_then(|u| u.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let user = root.user.as_ref().and_then(|u| u.name.as_deref()).unwrap_or("");
     let credit = if user.is_empty() {
         "Unsplash".to_string()
     } else {
@@ -1791,17 +2154,92 @@ pub fn post_velvet_deeplink(
         return false;
     }
     let url = format!("{}/api/v1/deeplink", velvet_base.trim_end_matches('/'));
-    let body = serde_json::json!({
-        "media_id": media_id,
-        "title": title,
-        "type": media_type,
-        "tmdb": tmdb
+    let body = serde_json::to_string(&DeeplinkBody {
+        media_id,
+        title,
+        media_type,
+        tmdb,
     })
-    .to_string();
+    .unwrap_or_default();
     matches!(post_text(fast_agent(), &url, "application/json", &body), Some((200..=299, _)))
 }
 
 /* ======================== RICH TMDB ITEM DETAILS (TAGLINE + CAST + META, NO VIDEOS BLOAT) ======================== */
+
+fn parse_item_details_json(text: &str, media_type: &str) -> Option<ItemDetails> {
+    let doc: TmdbDetailsDoc<'_> = serde_json::from_str(text).ok()?;
+
+    let tagline = doc.tagline.as_deref().unwrap_or("").trim().to_string();
+    let genres = doc
+        .genres
+        .as_deref()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|g| g.name.as_deref())
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .unwrap_or_default();
+
+    let runtime_mins = if media_type == "tv" {
+        doc.episode_run_time
+            .as_deref()
+            .and_then(|a| a.first().and_then(|x| *x))
+            .or_else(|| doc.last_episode_to_air.as_ref().and_then(|e| e.runtime))
+            .unwrap_or(0) as i32
+    } else {
+        doc.runtime.unwrap_or(0) as i32
+    };
+
+    let cast = doc
+        .credits
+        .as_ref()
+        .and_then(|c| c.cast.as_deref())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.name.as_deref())
+                .take(4)
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+        .unwrap_or_default();
+
+    let mut certification = String::new();
+    if media_type == "tv" {
+        if let Some(arr) = doc.content_ratings.as_ref().and_then(|c| c.results.as_deref()) {
+            for r in arr {
+                if r.iso_3166_1.as_deref() == Some("US") {
+                    certification = r.rating.as_deref().unwrap_or("").to_string();
+                    break;
+                }
+            }
+        }
+    } else if let Some(arr) = doc.release_dates.as_ref().and_then(|c| c.results.as_deref()) {
+        for r in arr {
+            if r.iso_3166_1.as_deref() == Some("US") {
+                if let Some(dates) = r.release_dates.as_deref() {
+                    for d in dates {
+                        let c = d.certification.as_deref().unwrap_or("").trim();
+                        if !c.is_empty() {
+                            certification = c.to_string();
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    Some(ItemDetails {
+        tagline,
+        cast,
+        genres,
+        certification,
+        runtime_mins,
+    })
+}
 
 pub fn fetch_item_details(tmdb_key: &str, media_type: &str, tmdb_id: i32) -> Option<ItemDetails> {
     if media_type == "live" || tmdb_id <= 0 {
@@ -1832,79 +2270,7 @@ pub fn fetch_item_details(tmdb_key: &str, media_type: &str, tmdb_id: i32) -> Opt
     let (200..=299, text) = get_text(agent(), &url)? else {
         return None;
     };
-    let doc: Value = serde_json::from_str(&text).ok()?;
-
-    let tagline = doc.get("tagline").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let genres = doc
-        .get("genres")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|g| g.get("name").and_then(Value::as_str))
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" · ")
-        })
-        .unwrap_or_default();
-
-    let runtime_mins = if media_type == "tv" {
-        doc.get("episode_run_time")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_i64)
-            .or_else(|| doc.get("last_episode_to_air").and_then(|e| e.get("runtime")).and_then(Value::as_i64))
-            .unwrap_or(0) as i32
-    } else {
-        doc.get("runtime").and_then(Value::as_i64).unwrap_or(0) as i32
-    };
-
-    let cast = doc
-        .get("credits")
-        .and_then(|c| c.get("cast"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| p.get("name").and_then(Value::as_str))
-                .take(4)
-                .collect::<Vec<_>>()
-                .join(" · ")
-        })
-        .unwrap_or_default();
-
-    let mut certification = String::new();
-    if media_type == "tv" {
-        if let Some(arr) = doc.get("content_ratings").and_then(|c| c.get("results")).and_then(Value::as_array) {
-            for r in arr {
-                if r.get("iso_3166_1").and_then(Value::as_str) == Some("US") {
-                    certification = r.get("rating").and_then(Value::as_str).unwrap_or("").to_string();
-                    break;
-                }
-            }
-        }
-    } else if let Some(arr) = doc.get("release_dates").and_then(|c| c.get("results")).and_then(Value::as_array) {
-        for r in arr {
-            if r.get("iso_3166_1").and_then(Value::as_str) == Some("US") {
-                if let Some(dates) = r.get("release_dates").and_then(Value::as_array) {
-                    for d in dates {
-                        let c = d.get("certification").and_then(Value::as_str).unwrap_or("").trim();
-                        if !c.is_empty() {
-                            certification = c.to_string();
-                            break;
-                        }
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    let det = ItemDetails {
-        tagline,
-        cast,
-        genres,
-        certification,
-        runtime_mins,
-    };
+    let det = parse_item_details_json(&text, media_type)?;
     if let Ok(mut dc) = details_cache().lock() {
         if dc.len() > 80 {
             dc.clear();
@@ -2071,5 +2437,139 @@ pub fn sync_all_boot(
         shows,
         movies,
         live_events: live,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_typed_velvet_home_and_bounded_meta() {
+        // Test escaped UTF-8 strings, null fields, continue watching progress, and warm enrichment
+        let sample = r#"{
+            "rails": [
+                {
+                    "id": "continue_watching",
+                    "items": [
+                        {
+                            "id": "movie:550",
+                            "title": "Fight \"Club\"\nSpecial",
+                            "kind": "movie",
+                            "ids": { "tmdb": 550 },
+                            "year": 1999,
+                            "rating": 8.43,
+                            "overview": "Line 1\n\"Quoted\"",
+                            "poster_path": "/p550.jpg",
+                            "backdrop_path": null,
+                            "landscape_path": "/api/v1/artwork/bg550",
+                            "genres": ["Drama", null, "Thriller", "Extra"],
+                            "certification": "R",
+                            "runtime_mins": 139,
+                            "palette": { "focus_rgb": [210, 60, 45] },
+                            "progress": {
+                                "last_played": "2026-12-27T10:00:00Z",
+                                "percent": 42.4,
+                                "watched": false,
+                                "position_secs": 3500.0,
+                                "duration_secs": 8340.0
+                            },
+                            "unused_giant_blob": [1, 2, 3, {"nested": "ignored"}]
+                        }
+                    ]
+                },
+                {
+                    "id": "warm_trending",
+                    "items": [
+                        {
+                            "id": "series:1399",
+                            "kind": "series",
+                            "ids": { "tmdb": 1399 },
+                            "genres": ["Fantasy", "Drama"],
+                            "certification": "TV-MA",
+                            "runtime_mins": 55,
+                            "palette": { "focus_rgb": [90, 120, 200] }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let (items, cw_warm, other_warm) =
+            parse_velvet_home_json(sample, "http://192.168.1.50:7421").expect("parse velvet home");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].tmdb, 550);
+        assert_eq!(items[0].title, "Fight \"Club\"\nSpecial");
+        assert_eq!(items[0].genres, "Drama · Thriller · Extra");
+        assert_eq!(items[0].backdrop_url, "http://192.168.1.50:7421/api/v1/artwork/bg550");
+        assert_eq!(items[0].progress_pct, 42);
+        assert_eq!(items[0].accent_r, 210);
+        assert!(items[0].has_accent);
+        assert_eq!(cw_warm.len(), 1);
+        assert_eq!(other_warm.len(), 1);
+        assert_eq!(other_warm[0].0, "tv:1399");
+
+        // Verify VELVET_META stays strictly <= MAX_VELVET_META across 5,000 rotating unique IDs
+        for batch in 0..10 {
+            let cw: Vec<(String, VelvetEnrich)> = (0..10)
+                .map(|i| (format!("movie:{}", batch * 1000 + i), VelvetEnrich::default()))
+                .collect();
+            let other: Vec<(String, VelvetEnrich)> = (10..500)
+                .map(|i| (format!("tv:{}", batch * 1000 + i), VelvetEnrich::default()))
+                .collect();
+            insert_velvet_meta_bounded(cw, other);
+            let len = velvet_meta().lock().unwrap().len();
+            assert!(len <= MAX_VELVET_META, "VELVET_META leaked: {}", len);
+        }
+    }
+
+    #[test]
+    fn test_typed_live_sports_and_tmdb_details_parity() {
+        let live_json = r#"{
+            "items": [
+                {"category": "channels", "id": "ch1", "name": "Ignored"},
+                {"category": "events", "id": "ev2", "name": "Lakers vs \"Celtics\"", "league": "NBA", "poster": "https://img/nba.jpg", "start_ts": 1700000000000},
+                {"category": "events", "id": "ev1", "name": "Real Madrid vs Barca", "league": null, "poster": null, "start_ts": 0}
+            ]
+        }"#;
+        let events = parse_live_sports_json(live_json, 1700000000000).expect("parse live");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].live_id, "ev2");
+        assert_eq!(events[0].title, "Lakers vs \"Celtics\"");
+        assert!(events[0].is_streaming);
+        assert_eq!(events[1].live_id, "ev1");
+
+        let movie_det = r#"{
+            "tagline": "  Mischief. Mayhem. Soap.  ",
+            "runtime": 139,
+            "genres": [{"name": "Drama"}, {"name": "Thriller"}],
+            "credits": {
+                "cast": [{"name": "Edward Norton"}, {"name": "Brad Pitt"}],
+                "crew": [{"name": "Ignored Crew 1"}, {"name": "Ignored Crew 2"}]
+            },
+            "release_dates": {
+                "results": [
+                    {"iso_3166_1": "GB", "release_dates": [{"certification": "18"}]},
+                    {"iso_3166_1": "US", "release_dates": [{"certification": ""}, {"certification": "R"}]}
+                ]
+            }
+        }"#;
+        let md = parse_item_details_json(movie_det, "movie").expect("movie details");
+        assert_eq!(md.tagline, "Mischief. Mayhem. Soap.");
+        assert_eq!(md.runtime_mins, 139);
+        assert_eq!(md.genres, "Drama · Thriller");
+        assert_eq!(md.cast, "Edward Norton · Brad Pitt");
+        assert_eq!(md.certification, "R");
+
+        let tv_det = r#"{
+            "tagline": "",
+            "episode_run_time": [],
+            "last_episode_to_air": {"runtime": 58},
+            "content_ratings": {
+                "results": [{"iso_3166_1": "US", "rating": "TV-MA"}]
+            }
+        }"#;
+        let td = parse_item_details_json(tv_det, "tv").expect("tv details");
+        assert_eq!(td.runtime_mins, 58);
+        assert_eq!(td.certification, "TV-MA");
     }
 }
