@@ -591,7 +591,7 @@ namespace SettleRust
             RepositionRailRows();
             UpdateLivePill();
             if (_zone == Zone.Rail) UpdateRailRow();
-            else if (first >= 0) HydrateRailPosters(first);
+            else if (first >= 0) HydrateRailPosters(first, allowNetwork: false);
         }
 
         private void EnsureRailsReady()
@@ -4311,11 +4311,8 @@ namespace SettleRust
                     var s = sTask.Result;
                     var m = mTask.Result;
                     var lv = lvTask.Result;
-                    _svc.ApplyCachedProviders(s);
-                    _svc.ApplyCachedProviders(m);
-                    _svc.ApplyVelvetEnrichment(s);
-                    _svc.ApplyVelvetEnrichment(m);
-                    _svc.ApplyVelvetEnrichment(_watchlist);
+                    // Shows & movies are already enriched by Rust fetch_tmdb_trending; only refresh watchlist once
+                    if (_watchlist.Count > 0) _svc.ApplyVelvetEnrichment(_watchlist);
                     OnUi(() =>
                     {
                         if (cw.Ok) { _rowItems[RowContinue] = cw.Items; _rowBuilt[RowContinue] = false; }

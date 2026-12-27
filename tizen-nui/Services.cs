@@ -363,6 +363,7 @@ namespace SettleRust
                         File.Delete(badPath);
                 }
                 catch { }
+                NativeRust.InvalidatePosterIndex(badPath);
             }
             if (item != null)
             {

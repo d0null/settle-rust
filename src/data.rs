@@ -96,40 +96,75 @@ pub struct GalleryPhotoResult {
     pub needs_fetch: bool,
 }
 
+fn is_zero_i32(v: &i32) -> bool { *v == 0 }
+fn is_zero_u8(v: &u8) -> bool { *v == 0 }
+fn is_zero_f64(v: &f64) -> bool { *v == 0.0 }
+fn is_false(v: &bool) -> bool { !*v }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct MediaItem {
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub tmdb: i32,
-    #[serde(rename = "Type")]
+    #[serde(rename = "Type", skip_serializing_if = "String::is_empty")]
     pub media_type: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub velvet_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub live_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub poster_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub year: String,
+    #[serde(skip_serializing_if = "is_zero_f64")]
     pub rating: f64,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub overview: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub poster_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub backdrop_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub backdrop_url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub genres: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub certification: String,
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub runtime_mins: i32,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub tagline: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub cast: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub display_meta: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub cached_poster: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub cached_backdrop: String,
+    #[serde(skip_serializing_if = "is_zero_u8")]
     pub accent_r: u8,
+    #[serde(skip_serializing_if = "is_zero_u8")]
     pub accent_g: u8,
+    #[serde(skip_serializing_if = "is_zero_u8")]
     pub accent_b: u8,
+    #[serde(skip_serializing_if = "is_false")]
     pub has_accent: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub provider_badge: String,
+    #[serde(skip_serializing_if = "is_false")]
     pub is_streaming: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub is_rent: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub stream_on: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub rent_on: String,
+    #[serde(skip_serializing_if = "is_false")]
     pub providers_loaded: bool,
+    #[serde(skip_serializing_if = "is_zero_i32")]
     pub progress_pct: i32,
 }
 
@@ -1360,36 +1395,182 @@ pub fn search_all(data_dir: &str, velvet_base: &str, tmdb_key: &str, query: &str
     results
 }
 
-/* ======================== PRE-BAKED METADATA & CACHED PATHS ======================== */
+/* ======================== PRE-BAKED METADATA & IN-RAM POSTER INDEX ======================== */
+
+struct PosterIndex {
+    loaded_dir: String,
+    loaded: bool,
+    /// Maps file stem (e.g. "movie_123_w185" or "art_0123456789abcdef") -> (ext_rank, full_path)
+    entries: HashMap<String, (u8, String)>,
+}
+
+static POSTER_INDEX: OnceLock<Mutex<PosterIndex>> = OnceLock::new();
+
+fn poster_index() -> &'static Mutex<PosterIndex> {
+    POSTER_INDEX.get_or_init(|| {
+        Mutex::new(PosterIndex {
+            loaded_dir: String::new(),
+            loaded: false,
+            entries: HashMap::new(),
+        })
+    })
+}
+
+fn image_ext_rank(name: &str) -> Option<(&str, u8)> {
+    if let Some(stem) = name.strip_suffix(".jpg") {
+        Some((stem, 0))
+    } else if let Some(stem) = name.strip_suffix(".webp") {
+        Some((stem, 1))
+    } else if let Some(stem) = name.strip_suffix(".png") {
+        Some((stem, 2))
+    } else if let Some(stem) = name.strip_suffix(".gif") {
+        Some((stem, 3))
+    } else {
+        None
+    }
+}
+
+fn ensure_poster_index_loaded(idx: &mut PosterIndex, posters_dir: &str) {
+    if idx.loaded && idx.loaded_dir == posters_dir {
+        return;
+    }
+    idx.entries.clear();
+    idx.loaded_dir.clear();
+    idx.loaded_dir.push_str(posters_dir);
+    idx.loaded = true;
+    let Ok(rd) = std::fs::read_dir(posters_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(ns) = name.to_str() else { continue };
+        let Some((stem, rank)) = image_ext_rank(ns) else { continue };
+        let Ok(meta) = ent.metadata() else { continue };
+        if !meta.is_file() || meta.len() < 128 {
+            continue;
+        }
+        let full = ent.path().to_string_lossy().into_owned();
+        match idx.entries.get_mut(stem) {
+            Some((old_rank, old_path)) => {
+                if rank < *old_rank {
+                    *old_rank = rank;
+                    *old_path = full;
+                }
+            }
+            None => {
+                idx.entries.insert(stem.to_string(), (rank, full));
+            }
+        }
+    }
+}
+
+pub fn poster_index_record(posters_dir: &str, full_path: &str) {
+    if posters_dir.is_empty() || full_path.is_empty() {
+        return;
+    }
+    let Some(fname) = Path::new(full_path).file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Some((stem, rank)) = image_ext_rank(fname) else {
+        return;
+    };
+    if let Ok(mut idx) = poster_index().lock() {
+        if idx.loaded && idx.loaded_dir == posters_dir {
+            match idx.entries.get_mut(stem) {
+                Some((old_rank, old_path)) => {
+                    if rank <= *old_rank {
+                        *old_rank = rank;
+                        *old_path = full_path.to_string();
+                    }
+                }
+                None => {
+                    idx.entries.insert(stem.to_string(), (rank, full_path.to_string()));
+                }
+            }
+        }
+    }
+}
+
+pub fn poster_index_invalidate_path(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let Some(fname) = Path::new(path).file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Some((stem, _)) = image_ext_rank(fname) else {
+        return;
+    };
+    if let Ok(mut idx) = poster_index().lock() {
+        if idx.loaded {
+            if let Some((_, cur)) = idx.entries.get(stem) {
+                if cur == path {
+                    idx.entries.remove(stem);
+                }
+            }
+        }
+    }
+}
+
+pub fn poster_index_clear(posters_dir: &str) {
+    if let Ok(mut idx) = poster_index().lock() {
+        if posters_dir.is_empty() || idx.loaded_dir == posters_dir {
+            idx.entries.clear();
+            idx.loaded = false;
+        }
+    }
+}
 
 pub fn format_display_meta(it: &MediaItem) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(4);
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
     if !it.year.is_empty() {
-        parts.push(it.year.clone());
+        out.push_str(&it.year);
     }
     if !it.certification.is_empty() {
-        parts.push(it.certification.clone());
+        if !out.is_empty() {
+            out.push_str("  ·  ");
+        }
+        out.push_str(&it.certification);
     }
     if it.runtime_mins > 0 {
+        if !out.is_empty() {
+            out.push_str("  ·  ");
+        }
         if it.runtime_mins >= 60 {
-            parts.push(format!("{}h {}m", it.runtime_mins / 60, it.runtime_mins % 60));
+            let _ = write!(out, "{}h {}m", it.runtime_mins / 60, it.runtime_mins % 60);
         } else {
-            parts.push(format!("{}m", it.runtime_mins));
+            let _ = write!(out, "{}m", it.runtime_mins);
         }
     }
     if !it.genres.is_empty() {
-        parts.push(it.genres.clone());
+        if !out.is_empty() {
+            out.push_str("  ·  ");
+        }
+        out.push_str(&it.genres);
     }
-    parts.join("  ·  ")
+    out
 }
 
 pub fn populate_derived_fields(posters_dir: &str, items: &mut [MediaItem]) {
-    let pdir = Path::new(posters_dir);
+    use std::fmt::Write;
+    if posters_dir.is_empty() {
+        for it in items.iter_mut() {
+            it.display_meta = format_display_meta(it);
+        }
+        return;
+    }
+    let Ok(mut idx) = poster_index().lock() else {
+        for it in items.iter_mut() {
+            it.display_meta = format_display_meta(it);
+        }
+        return;
+    };
+    ensure_poster_index_loaded(&mut idx, posters_dir);
+    let mut stem = String::with_capacity(40);
     for it in items.iter_mut() {
         it.display_meta = format_display_meta(it);
-        if posters_dir.is_empty() {
-            continue;
-        }
+        stem.clear();
         if !it.poster_url.is_empty() {
             let key = if !it.live_id.is_empty() {
                 it.live_id.as_str()
@@ -1398,24 +1579,41 @@ pub fn populate_derived_fields(posters_dir: &str, items: &mut [MediaItem]) {
             } else {
                 it.poster_url.as_str()
             };
-            let bp = pdir.join(format!("art_{:016x}", fnv1a64(key.as_bytes())));
-            it.cached_poster = find_cached_image(&bp.to_string_lossy()).unwrap_or_default();
+            let _ = write!(stem, "art_{:016x}", fnv1a64(key.as_bytes()));
+            it.cached_poster = idx
+                .entries
+                .get(stem.as_str())
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
         } else if !it.poster_path.is_empty() {
-            let bp = pdir.join(format!("{}_{}_w185", it.media_type, it.tmdb));
-            it.cached_poster = find_cached_image(&bp.to_string_lossy()).unwrap_or_default();
+            let _ = write!(stem, "{}_{}_w185", it.media_type, it.tmdb);
+            it.cached_poster = idx
+                .entries
+                .get(stem.as_str())
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
         }
 
+        stem.clear();
         if !it.backdrop_url.is_empty() {
             let key = if !it.velvet_id.is_empty() {
                 it.velvet_id.as_str()
             } else {
                 it.backdrop_url.as_str()
             };
-            let bp = pdir.join(format!("bg_{:016x}", fnv1a64(key.as_bytes())));
-            it.cached_backdrop = find_cached_image(&bp.to_string_lossy()).unwrap_or_default();
+            let _ = write!(stem, "bg_{:016x}", fnv1a64(key.as_bytes()));
+            it.cached_backdrop = idx
+                .entries
+                .get(stem.as_str())
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
         } else if !it.backdrop_path.is_empty() {
-            let bp = pdir.join(format!("bg_{}_{}", it.media_type, it.tmdb));
-            it.cached_backdrop = find_cached_image(&bp.to_string_lossy()).unwrap_or_default();
+            let _ = write!(stem, "bg_{}_{}", it.media_type, it.tmdb);
+            it.cached_backdrop = idx
+                .entries
+                .get(stem.as_str())
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
         }
     }
 }
@@ -1448,6 +1646,7 @@ fn find_cached_image(base_path: &str) -> Option<String> {
             }
             // Self-heal: remove truncated/corrupt cached file immediately
             let _ = std::fs::remove_file(p);
+            poster_index_invalidate_path(&cand);
         }
     }
     None
@@ -1503,6 +1702,7 @@ pub fn ensure_image(
     if !is_valid_image_bytes(&save_bytes) || !write_atomic(Path::new(&final_path), &save_bytes) {
         return None;
     }
+    poster_index_record(posters_dir, &final_path);
 
     let mut res = ImageEnsureResult {
         path: final_path,
@@ -1516,7 +1716,9 @@ pub fn ensure_image(
     }
 
     if !posters_dir.is_empty() && (IMAGE_DOWNLOADS.fetch_add(1, Ordering::Relaxed) & 31) == 0 {
-        let _ = prune_cache_dir(posters_dir, 260, 200, 36 * 1024 * 1024);
+        if prune_cache_dir(posters_dir, 260, 200, 36 * 1024 * 1024) > 0 {
+            poster_index_clear(posters_dir);
+        }
     }
     Some(res)
 }
@@ -1537,12 +1739,7 @@ fn load_gallery_locked(slot: &mut Option<(String, WallGallery)>, data_dir: &str)
     let legacy_wall = Path::new(data_dir).join("wall.jpg");
     if g.items.is_empty() && legacy_wall.exists() {
         let old = read_json_file::<WallMeta>(&Path::new(data_dir).join("wall_meta.json")).unwrap_or_default();
-        let (mut r, mut gr, mut b, mut has, mut luma) = (old.accent_r, old.accent_g, old.accent_b, old.has_accent, old.avg_luma);
-        if !has || luma == 0 {
-            if let Some(pal) = crate::palette::extract_jpeg_palette_path(&legacy_wall.to_string_lossy()) {
-                r = pal.accent.0; gr = pal.accent.1; b = pal.accent.2; has = true; luma = pal.avg_luma;
-            }
-        }
+        // Keep Frame 0 instant: never synchronously decode a 1280x720/1080p JPEG here!
         g.day = old.day;
         g.topic_idx = old.topic_idx;
         g.index = 0;
@@ -1550,11 +1747,11 @@ fn load_gallery_locked(slot: &mut Option<(String, WallGallery)>, data_dir: &str)
             file: "wall.jpg".to_string(),
             caption: old.caption,
             credit: old.credit,
-            accent_r: r,
-            accent_g: gr,
-            accent_b: b,
-            has_accent: has,
-            avg_luma: luma,
+            accent_r: old.accent_r,
+            accent_g: old.accent_g,
+            accent_b: old.accent_b,
+            has_accent: old.has_accent,
+            avg_luma: old.avg_luma,
         });
     }
     if !g.items.is_empty() {
@@ -1585,7 +1782,7 @@ pub fn gallery_current(data_dir: &str) -> GalleryPhotoResult {
         Ok(g) => g,
         Err(_) => return GalleryPhotoResult::default(),
     };
-    let mut g = load_gallery_locked(&mut guard, data_dir);
+    let g = load_gallery_locked(&mut guard, data_dir);
     if g.items.is_empty() {
         let wall = Path::new(data_dir).join("wall.jpg");
         return GalleryPhotoResult {
@@ -1596,16 +1793,29 @@ pub fn gallery_current(data_dir: &str) -> GalleryPhotoResult {
     }
     let idx = g.index.clamp(0, (g.items.len() - 1) as i32) as usize;
     let p = Path::new(data_dir).join(&g.items[idx].file);
+    // Defer missing wallpaper palette extraction off Frame 0 (UI thread) onto a background thread
     if (!g.items[idx].has_accent || g.items[idx].avg_luma == 0) && p.exists() {
-        if let Some(pal) = crate::palette::extract_jpeg_palette_path(&p.to_string_lossy()) {
-            g.items[idx].accent_r = pal.accent.0;
-            g.items[idx].accent_g = pal.accent.1;
-            g.items[idx].accent_b = pal.accent.2;
-            g.items[idx].has_accent = true;
-            g.items[idx].avg_luma = pal.avg_luma;
-            write_json_file(&Path::new(data_dir).join("wall_gallery.json"), &g);
-            *guard = Some((data_dir.to_string(), g.clone()));
-        }
+        let p_bg = p.clone();
+        let d_bg = data_dir.to_string();
+        let file_bg = g.items[idx].file.clone();
+        let _ = std::thread::Builder::new()
+            .name("wall-pal-bg".into())
+            .spawn(move || {
+                if let Some(pal) = crate::palette::extract_jpeg_palette_path(&p_bg.to_string_lossy()) {
+                    if let Ok(mut guard) = gallery_mem().lock() {
+                        let mut g2 = load_gallery_locked(&mut guard, &d_bg);
+                        if let Some(slot_it) = g2.items.iter_mut().find(|x| x.file == file_bg) {
+                            slot_it.accent_r = pal.accent.0;
+                            slot_it.accent_g = pal.accent.1;
+                            slot_it.accent_b = pal.accent.2;
+                            slot_it.has_accent = true;
+                            slot_it.avg_luma = pal.avg_luma;
+                            write_json_file(&Path::new(&d_bg).join("wall_gallery.json"), &g2);
+                            *guard = Some((d_bg, g2));
+                        }
+                    }
+                }
+            });
     }
     GalleryPhotoResult {
         path: p.to_string_lossy().to_string(),
@@ -2071,5 +2281,49 @@ pub fn sync_all_boot(
         shows,
         movies,
         live_events: live,
+    }
+}
+
+#[cfg(test)]
+mod poster_index_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_poster_index_scan_record_invalidate_and_compact_json() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("settle_pidx_test_{}", ns));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ds = dir.to_string_lossy().to_string();
+
+        // Create one valid (>128 B) poster and one tiny (<128 B) bogus file
+        let p_ok = dir.join("movie_101_w185.jpg");
+        std::fs::write(&p_ok, vec![0xFFu8; 256]).unwrap();
+        let p_bad = dir.join("movie_102_w185.jpg");
+        std::fs::write(&p_bad, vec![0u8; 16]).unwrap();
+
+        let mut items = vec![
+            MediaItem { tmdb: 101, media_type: "movie".into(), title: "A".into(), poster_path: "/a.jpg".into(), ..MediaItem::default() },
+            MediaItem { tmdb: 102, media_type: "movie".into(), title: "B".into(), poster_path: "/b.jpg".into(), ..MediaItem::default() },
+        ];
+        populate_derived_fields(&ds, &mut items);
+        assert_eq!(items[0].cached_poster, p_ok.to_string_lossy());
+        assert!(items[1].cached_poster.is_empty());
+
+        // Invalidation removes entry immediately
+        poster_index_invalidate_path(&p_ok.to_string_lossy());
+        populate_derived_fields(&ds, &mut items);
+        assert!(items[0].cached_poster.is_empty());
+
+        // Compact MediaItem skips empty/zero/false fields and round-trips cleanly
+        let json = serde_json::to_string(&items[0]).unwrap();
+        assert!(!json.contains("Overview"));
+        assert!(!json.contains("HasAccent"));
+        let back: MediaItem = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tmdb, 101);
+        assert_eq!(back.title, "A");
+
+        poster_index_clear(&ds);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
